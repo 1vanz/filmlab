@@ -120,6 +120,20 @@ no auto-brightness (consistent, predictable exposure), 16-bit
 throughout. Verified with Nikon Z 6_2 NEF; LibRaw covers the usual
 brands.
 
+## Acknowledgements
+
+- **[firenzemc/imaconfilm](https://github.com/firenzemc/imaconfilm)** — this
+  project began after reading its source. The density-domain develop model
+  (per-channel film-base division in log space) and the estimation
+  heuristics in `film/analysis.py` — film-base detection from unsaturated
+  red-channel pixels, the R/B base-ratio negative test, grey-world white
+  balance on bright near-neutral pixels, the raw/linear export modes —
+  are informed by that reading and reimplemented here. No code was
+  copied from it.
+- **[darktable](https://www.darktable.org/)**'s negadoctor module — the
+  original density-domain negative workflow that imaconfilm, and in turn
+  this project, learned from.
+
 ## Known limitations
 
 - Single-frame C-41 scans have no unexposed gaps; the pedestal falls
