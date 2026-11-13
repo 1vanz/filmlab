@@ -1,0 +1,19 @@
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# os / editors
+.DS_Store
+
+# per-roll working data (outputs, not source)
+out/
+preview/
+convert/
+lut/
+contact_sheet.jpg
+sheet.jpg
+lut_pick.html
+roll.toml

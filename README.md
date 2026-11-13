@@ -1,0 +1,151 @@
+# filmlab
+
+A small, composable image-processing suite with two fronts on one core:
+
+- **`filmlab film`** — scanned film: 3F/`.fff` and 16-bit TIFF strips,
+  auto frame splitting with format priors, C-41 orange-mask removal in
+  density space, E-6 linear develop, per-roll config, batch export.
+- **`filmlab lut`** — `.cube` LUT looks for digital photos
+  (JPG/TIFF/PNG and RAW via LibRaw), with a static HTML look-picker.
+
+Stages are independent and composable: split a strip without colour
+work, export untouched crops for another tool, or run the whole develop.
+(The legacy `filmdev` command is kept as an alias for `filmlab film`.)
+
+```
+filmlab/
+├── core/    colour encoding, tone, .cube LUT engine, ICC IO, contact sheet
+├── film/    fff decoding, frame splitting, density develop, roll.toml, convert
+└── digi/    LUT application + look-picker page (RAW via rawpy)
+```
+
+## Install
+
+```bash
+python3 -m pip install -e .            # core (numpy, tifffile, Pillow, tomli-w)
+python3 -m pip install -e ".[raw]"     # + RAW support (rawpy/LibRaw)
+python3 -m pip install -e ".[dev]"     # + pytest / ruff / pre-commit (development)
+```
+
+## Film workflow — stages you can combine
+
+```bash
+# geometry only: detect frames (+ column trim), write roll.toml
+filmlab film split ROLL_DIR --format 645 --type e6 --camera "Bronica ETRSi"
+
+# split + colour profile (film base / black / white balance) in one step
+filmlab film analyze ROLL_DIR --format 645 --type c41 --stock "Portra 400"
+
+# fast low-res render to verify edits in roll.toml
+filmlab film preview ROLL_DIR
+
+# full-resolution export -> ROLL_DIR/out/ (16-bit TIFF + JPEG, sRGB ICC)
+filmlab film develop ROLL_DIR
+
+# grading-free export -> ROLL_DIR/convert/<mode>/
+filmlab film convert ROLL_DIR --mode raw      # untouched scan values (negadoctor / archive)
+filmlab film convert ROLL_DIR --mode linear   # colour-normalised, no gamma (C1 / LR)
+```
+
+`develop` and `convert --mode linear` estimate a missing colour profile
+on demand (and write it back), so `split` alone is enough for slide film
+that just needs cutting. Already-cut single-frame scans need no
+`--format`: each file becomes one frame automatically.
+
+### Film formats
+
+`--format` accepts registered names or a fully parameterised spec:
+
+| name | film | frame | pitch |
+|---|---|---|---|
+| `135` | 35mm | 36x24 | 38mm |
+| `135hf` | 35mm half frame | 18x24 | 19mm |
+| `645` | 120 | 41.5x56 | 47mm |
+| `66` | 120 | 56x56 | 60mm |
+| `67` | 120 | 69x56 | 74mm |
+| `69` | 120 | 84x56 | 93mm |
+
+```
+--format custom:film_width=61,frame_along=42,frame_across=56,pitch=47
+```
+
+Pitch is measured from the strip when detectable; the prior is only a
+fallback. `--type auto` detects C-41 vs E-6 from the film base
+(orange-mask ratio > 1.35).
+
+### Pipeline
+
+1. **Decode** — `.fff` is a big-endian TIFF container; tifffile parses
+   it, pixel access is a zero-copy memmap (rows are paged per frame).
+2. **Split** — per-row brightness + texture over the central window;
+   saturated texture-free fog rows excluded; gap-aware bridging of dark
+   frame interiors; grid-anchor voting on the measured pitch; content
+   column trim to the film gate.
+3. **Develop** — C-41: `D = log10(base / (raw - pedestal))` per channel
+   (dividing by the film base neutralises the orange mask and inverts
+   in one step), grey-world WB from bright near-neutral pixels,
+   per-frame dmax auto exposure. E-6: linear scale from per-channel
+   film black to per-frame white.
+4. **Grade** — black point, contrast, saturation, true sRGB transfer
+   curve, optional `.cube` LUT (`grade.lut` in roll.toml).
+5. **Export** — 16-bit deflate TIFF with measured DPI + sRGB ICC
+   (`FILMDEV_sRGB_ICC` overrides the profile path), JPEG, contact sheet.
+
+### roll.toml
+
+Everything `split`/`analyze` write is editable: frame bounds
+(`[[strip]] frames`, set the matching `frame_sources` entry to
+`"manual"`), `profile.*`, `grade.*`, `export.*`. Develop always honours
+the file, so a roll can be reproduced exactly later.
+
+## LUT looks
+
+```bash
+filmlab lut list                          # available looks
+filmlab lut pick IMG_4032.jpg             # -> lut_pick.html, compare all looks
+filmlab lut apply ~/photos/trip --lut warm_film --strength 0.8
+filmlab lut apply DSC_0421.NEF --lut faded_print
+```
+
+LUT search order: `./luts`, `~/.filmlab/luts`, built-ins. The shipped
+looks (warm_film, cool_clear, faded_print, mono_classic) are simple
+formula-generated demos — for real film emulations, drop the free
+[RawTherapee film-simulation CLUTs](https://rawpedia.rawtherapee.com/Film_Simulation)
+(Portra, Ektar, Gold, Velvia, ...) into `~/.filmlab/luts/`. The same
+library serves both fronts: a look that works on digital photos can
+also grade film scans via `grade.lut` in roll.toml.
+
+RAW notes: files decode via rawpy/LibRaw with camera white balance and
+no auto-brightness (consistent, predictable exposure), 16-bit
+throughout. Verified with Nikon Z 6_2 NEF; LibRaw covers the usual
+brands.
+
+## Known limitations
+
+- Single-frame C-41 scans have no unexposed gaps; the pedestal falls
+  back to a low percentile (strips preferred).
+- Frame bounds use the nominal frame length; unusual crops may need
+  manual `frames` edits in roll.toml.
+- E-6 under artificial light keeps its cast (fix via `grade.wb` or LUT).
+- Strips are assumed vertical (long axis = film advance direction).
+
+## Development
+
+```bash
+python3 -m pip install -e ".[dev]"
+pre-commit install        # ruff lint + format run on every commit
+pytest -q                 # 27 tests, ~0.1s (synthetic data, no samples needed)
+ruff check . && ruff format --check .
+```
+
+Tests cover the colour maths, the .cube engine, the format registry,
+roll.toml roundtrips, and the frame splitter on synthetic strips
+(including a dark night frame and a light-struck tail — the hard case).
+
+## Pre-publish checklist (GitHub)
+
+- [x] Licence: MIT
+- [x] Tests + ruff + pre-commit + CI (`.github/workflows/ci.yml`)
+- [ ] Short description + a before/after sample image (film strip ->
+      developed contact sheet) once real C-41 rolls are tested
+- [ ] Push after the real-roll verification

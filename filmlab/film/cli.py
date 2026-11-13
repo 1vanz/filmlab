@@ -1,0 +1,382 @@
+"""film subcommands: split / analyze / preview / develop / convert.
+
+Composable stages sharing roll.toml state:
+
+  split    geometry only: decode + auto frame detection (+ column trim)
+  analyze  split + colour profile estimation (base / black / white balance)
+  preview  fast low-res render of the current roll.toml
+  develop  full-resolution export (mask removal + grade, per film type)
+  convert  grading-free export: raw scan crops or linear developed TIFFs
+
+`develop`/`convert` estimate a missing colour profile lazily, so
+`split` alone is enough for e.g. slide film that only needs cutting.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from ..core import imgio as export
+from ..core.color import Grade, to_u8, to_u16
+from ..core.lut import load_lut
+from . import analysis, convert, develop, rollfile
+from . import split as splitmod
+from .fff import ScanFile, scan_files
+from .formats import FORMATS, get_format
+from .rollfile import Film, Roll, Strip, StripProfile
+
+STRIP_ASPECT = 1.6
+
+
+# ---------------------------------------------------------------- render
+
+
+def _render(rgb: np.ndarray, film_type: str, profile: StripProfile, grade: Grade) -> np.ndarray:
+    """Develop one frame to display-referred [0,1] RGB."""
+    if film_type == "c41":
+        x = develop.develop_negative(
+            rgb,
+            np.asarray(profile.pedestal, np.float32),
+            np.asarray(profile.base, np.float32),
+            grade,
+        )
+    else:
+        x = develop.develop_positive(rgb, np.asarray(profile.black, np.float32), grade)
+    lut = load_lut(grade)
+    if lut is not None:
+        x = lut.apply(x)
+    return x
+
+
+def _neutral_thumb(crop: np.ndarray) -> Image.Image:
+    """Film-type-agnostic thumbnail (robust percentile stretch)."""
+    lum = crop.mean(axis=2, keepdims=True)
+    lo, hi = np.percentile(lum, 0.5), np.percentile(lum, 99.5)
+    x = np.repeat(np.clip((lum - lo) / max(hi - lo, 1.0), 0, 1) ** (1 / 2.2), 3, axis=2)
+    return Image.fromarray(to_u8(x), "RGB")
+
+
+# --------------------------------------------------------------- geometry
+
+
+def _geometry(sf: ScanFile, small: np.ndarray, step: int, fmt):
+    """Frame rows + sources + black gaps (ds coords) + dpi for one scan file."""
+    h, w = sf.height, sf.width
+    if max(h, w) / min(h, w) >= STRIP_ASPECT:
+        if fmt is None:
+            sys.exit(
+                f"{sf.path.name}: strip scan needs --format ({', '.join(FORMATS)} or custom:...)"
+            )
+        sr = splitmod.split_strip(small, step, fmt)
+        rows = [[f.start // step, f.end // step] for f in sr.frames]
+        sources = [f.source for f in sr.frames]
+        return rows, sources, sr.gaps, (sr.px_per_mm or 0.0) * 25.4, sr.notes
+    rows = [[0, small.shape[0]]]
+    sources = ["detected"]
+    gaps: list[tuple[int, int]] = []
+    dpi = w / fmt.film_width * 25.4 if fmt is not None else 0.0
+    return rows, sources, gaps, dpi, []
+
+
+def _gaps_from_frames(frames: list[list[int]], height: int, step: int) -> list[tuple[int, int]]:
+    """Black gaps between frames (ds coords) for lazy profile estimation."""
+    h = height // step
+    gap_min = max(h // 100, 6)
+    ds = [[fr[0] // step, fr[1] // step] for fr in frames]
+    return [
+        (ds[i][1], ds[i + 1][0]) for i in range(len(ds) - 1) if ds[i + 1][0] - ds[i][1] >= gap_min
+    ]
+
+
+# ----------------------------------------------------------------- colour
+
+
+def _profile_from(
+    small: np.ndarray,
+    film_type: str,
+    frames: list[list[int]],
+    height: int,
+    step: int,
+    gaps: list[tuple[int, int]] | None = None,
+) -> StripProfile:
+    prof = StripProfile()
+    if gaps is None:
+        gaps = _gaps_from_frames(frames, height, step)
+    if film_type == "c41":
+        ped = analysis.gap_black(small, gaps)
+        if ped is None:
+            ped = analysis.estimate_pedestal(small)
+            print("    note: no gaps; pedestal from low percentile (less reliable)")
+        base = analysis.estimate_base(small, True)
+        wb = analysis.auto_wb(analysis.density(small, ped, base))
+        prof.pedestal = [round(float(v), 1) for v in ped]
+        prof.base = [round(float(v), 1) for v in base]
+        prof.black = [round(float(v), 1) for v in ped]
+        prof.wb = [round(float(v), 4) for v in wb]
+    else:  # e6
+        black = analysis.gap_black(small, gaps)
+        if black is None:
+            black = analysis.estimate_pedestal(small)
+        prof.black = [round(float(v), 1) for v in black]
+    return prof
+
+
+def _needs_profile(film_type: str, profile: StripProfile) -> bool:
+    if film_type == "c41":
+        return not any(profile.base)
+    return not any(profile.black)
+
+
+def _detect_type(small: np.ndarray) -> str:
+    return analysis.detect_type(analysis.estimate_base(small, True))
+
+
+# ---------------------------------------------------------------- commands
+
+
+def _split_roll(args: argparse.Namespace) -> tuple[Roll, list[tuple[str, Image.Image]], str]:
+    """Shared split stage for `split` and `analyze`."""
+    roll_dir = Path(args.dir)
+    files = scan_files(roll_dir)
+    if not files:
+        sys.exit(f"no .fff/.tif scans found in {roll_dir}")
+    fmt = get_format(args.format)
+    roll = Roll(film=Film(format=args.format or "", stock=args.stock, camera=args.camera))
+    film_type = args.type
+    thumbs: list[tuple[str, Image.Image]] = []
+    print(f"roll: {roll_dir.name}  ({len(files)} scan file(s))")
+    for f in files:
+        print(f"  {f.name}")
+        with ScanFile(f) as sf:
+            small, step = sf.downsampled()
+            rows, sources, gaps, dpi, notes = _geometry(sf, small, step, fmt)
+            for note in notes:
+                print(f"    {note}")
+            c0, c1 = splitmod.strip_column_bounds(small, rows)
+            frames = [[a * step, b * step, c0 * step, c1 * step] for a, b in rows]
+            if film_type == "auto":
+                film_type = _detect_type(small)
+            strip = Strip(file=f.name, frames=frames, frame_sources=sources)
+            strip.profile.dpi = round(dpi, 1)
+            roll.strips.append(strip)
+            for i, (a, b) in enumerate(rows):
+                crop = small[a : min(b, small.shape[0]), c0:c1]
+                thumbs.append((f"{f.name}  f{i + 1} [{sources[i]}]", _neutral_thumb(crop)))
+    roll.film.type = film_type
+    return roll, thumbs, film_type
+
+
+def cmd_split(args: argparse.Namespace) -> None:
+    roll, thumbs, film_type = _split_roll(args)
+    print(f"  film type: {film_type}")
+    out_toml = Path(args.out) if args.out else Path(args.dir) / "roll.toml"
+    rollfile.save(roll, out_toml)
+    export.contact_sheet(thumbs).save(Path(args.dir) / "contact_sheet.jpg", quality=90)
+    print(f"wrote {out_toml} (+ contact_sheet.jpg)")
+    print(
+        "next: `filmlab film develop` (colour profile estimated on demand), "
+        "or `filmlab film analyze` for split + profile in one step"
+    )
+
+
+def cmd_analyze(args: argparse.Namespace) -> None:
+    roll, _, film_type = _split_roll(args)
+    print(f"  film type: {film_type}")
+    thumbs: list[tuple[str, Image.Image]] = []
+    for strip in roll.strips:
+        with ScanFile(Path(args.dir) / strip.file) as sf:
+            small, step = sf.downsampled()
+            gaps = _gaps_from_frames(strip.frames, sf.height, step)
+            dpi = strip.profile.dpi
+            strip.profile = _profile_from(
+                small, roll.film.type, strip.frames, sf.height, step, gaps
+            )
+            strip.profile.dpi = dpi
+            print(f"    {strip.file}: black={strip.profile.black} wb={strip.profile.wb}")
+            for i, fr in enumerate(strip.frames):
+                r0, r1 = fr[0] // step, min(fr[1] // step, small.shape[0])
+                cc0, cc1 = (
+                    (fr[2] // step, min(fr[3] // step, small.shape[1]))
+                    if len(fr) > 3
+                    else (0, small.shape[1])
+                )
+                crop = small[r0:r1, cc0:cc1]
+                x = _render(crop, roll.film.type, strip.profile, Grade())
+                src = strip.frame_sources[i] if i < len(strip.frame_sources) else "?"
+                thumbs.append((f"{strip.file}  f{i + 1} [{src}]", Image.fromarray(to_u8(x), "RGB")))
+    out_toml = Path(args.out) if args.out else Path(args.dir) / "roll.toml"
+    rollfile.save(roll, out_toml)
+    export.contact_sheet(thumbs).save(Path(args.dir) / "contact_sheet.jpg", quality=90)
+    print(f"wrote {out_toml} (+ contact_sheet.jpg)")
+
+
+def _develop_common(roll_dir: Path, config: Path, lowres: bool) -> None:
+    roll = rollfile.load(config)
+    icc = export.srgb_icc()
+    out_dir = roll_dir / ("preview" if lowres else "out")
+    out_dir.mkdir(exist_ok=True)
+    thumbs: list[tuple[str, Image.Image]] = []
+    changed = False
+    for strip in roll.strips:
+        print(f"  {strip.file}")
+        with ScanFile(roll_dir / strip.file) as sf:
+            small, step = sf.downsampled()
+            if _needs_profile(roll.film.type, strip.profile):
+                gaps = _gaps_from_frames(strip.frames, sf.height, step)
+                dpi = strip.profile.dpi
+                strip.profile = _profile_from(
+                    small, roll.film.type, strip.frames, sf.height, step, gaps
+                )
+                strip.profile.dpi = dpi
+                changed = True
+                print(f"    profile estimated on demand: black={strip.profile.black}")
+            for i, fr in enumerate(strip.frames, 1):
+                if lowres:
+                    dr0, dr1 = fr[0] // step, min(fr[1] // step, small.shape[0])
+                    cc0, cc1 = (
+                        (fr[2] // step, min(fr[3] // step, small.shape[1]))
+                        if len(fr) > 3
+                        else (0, small.shape[1])
+                    )
+                    rgb = small[dr0:dr1, cc0:cc1]
+                else:
+                    rgb = sf.rows(fr[0], fr[1]).astype(np.float32)
+                    if len(fr) > 3:
+                        rgb = rgb[:, fr[2] : fr[3]]
+                x = _render(rgb, roll.film.type, strip.profile, roll.grade)
+                stem = Path(strip.file).stem
+                name = f"{stem}_f{i:02d}"
+                src = strip.frame_sources[i - 1] if i <= len(strip.frame_sources) else "?"
+                if "jpeg" in roll.export.formats or lowres:
+                    img = Image.fromarray(to_u8(x), "RGB")
+                    img.save(out_dir / f"{name}.jpg", quality=roll.export.jpeg_quality)
+                    thumbs.append((f"{name} [{src}]", img))
+                if not lowres and "tiff" in roll.export.formats:
+                    export.save_tiff(out_dir / f"{name}.tif", to_u16(x), strip.profile.dpi, icc)
+                sizes = f"{rgb.shape[1]}x{rgb.shape[0]}"
+                exts = [
+                    e
+                    for e, on in (
+                        ("jpg", True),
+                        ("tiff", not lowres and "tiff" in roll.export.formats),
+                    )
+                    if on
+                ]
+                print(f"    f{i:02d} {sizes} [{src}] -> {name} ({'+'.join(exts)})")
+    export.contact_sheet(thumbs).save(out_dir / "sheet.jpg", quality=90)
+    if changed:
+        rollfile.save(roll, config)
+        print(f"profiles written back to {config}")
+    print(f"done -> {out_dir}")
+
+
+def _load_config(roll_dir: Path, explicit: str | None) -> Path:
+    cfg = Path(explicit) if explicit else roll_dir / "roll.toml"
+    if not cfg.exists():
+        sys.exit(f"config not found: {cfg} (run `filmlab film split` or `analyze` first)")
+    return cfg
+
+
+def cmd_preview(args: argparse.Namespace) -> None:
+    _develop_common(Path(args.dir), _load_config(Path(args.dir), args.config), lowres=True)
+
+
+def cmd_develop(args: argparse.Namespace) -> None:
+    _develop_common(Path(args.dir), _load_config(Path(args.dir), args.config), lowres=False)
+
+
+def cmd_convert(args: argparse.Namespace) -> None:
+    roll_dir = Path(args.dir)
+    cfg = _load_config(roll_dir, args.config)
+    roll = rollfile.load(cfg)
+    out_dir = roll_dir / "convert" / args.mode
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for strip in roll.strips:
+        print(f"  {strip.file}")
+        with ScanFile(roll_dir / strip.file) as sf:
+            small, step = sf.downsampled()
+            if args.mode == "linear" and _needs_profile(roll.film.type, strip.profile):
+                gaps = _gaps_from_frames(strip.frames, sf.height, step)
+                dpi = strip.profile.dpi
+                strip.profile = _profile_from(
+                    small, roll.film.type, strip.frames, sf.height, step, gaps
+                )
+                strip.profile.dpi = dpi
+                rollfile.save(roll, cfg)
+            for i, fr in enumerate(strip.frames, 1):
+                stem = Path(strip.file).stem
+                rgb16 = sf.rows(fr[0], fr[1])
+                if len(fr) > 3:
+                    rgb16 = rgb16[:, fr[2] : fr[3]]
+                dest = out_dir / f"{stem}_f{i:02d}_{args.mode}.tif"
+                if args.mode == "raw":
+                    export.save_tiff(dest, rgb16, strip.profile.dpi, None)
+                else:
+                    x = convert.linear_develop(
+                        rgb16.astype(np.float32), roll.film.type, strip.profile
+                    )
+                    export.save_tiff(dest, to_u16(x), strip.profile.dpi, None)
+                print(f"    f{i:02d} -> {dest.name} ({rgb16.shape[1]}x{rgb16.shape[0]})")
+    print(f"done -> {out_dir}")
+
+
+# ----------------------------------------------------------------- parser
+
+
+def build_parser(p: argparse.ArgumentParser) -> None:
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("dir")
+        sp.add_argument(
+            "--format", default="", help=f"film format: {', '.join(FORMATS)}, custom:..., or blank"
+        )
+        sp.add_argument("--stock", default="")
+        sp.add_argument("--camera", default="")
+
+    ps = sub.add_parser("split", help="geometry only: detect frames, write roll.toml")
+    common(ps)
+    ps.add_argument("--type", default="auto", choices=["auto", "c41", "e6"])
+    ps.add_argument("--out", default="", help="roll.toml path (default DIR/roll.toml)")
+    ps.set_defaults(func=cmd_split)
+
+    pa = sub.add_parser("analyze", help="split + colour profile estimation")
+    common(pa)
+    pa.add_argument("--type", default="auto", choices=["auto", "c41", "e6"])
+    pa.add_argument("--out", default="", help="roll.toml path (default DIR/roll.toml)")
+    pa.set_defaults(func=cmd_analyze)
+
+    pp = sub.add_parser("preview", help="fast low-res render of the current roll.toml")
+    pp.add_argument("dir")
+    pp.add_argument("--config", default="")
+    pp.set_defaults(func=cmd_preview)
+
+    pd = sub.add_parser("develop", help="full-resolution export (TIFF + JPEG)")
+    pd.add_argument("dir")
+    pd.add_argument("--config", default="")
+    pd.set_defaults(func=cmd_develop)
+
+    pc = sub.add_parser("convert", help="grading-free export (raw crops / linear TIFFs)")
+    pc.add_argument("dir")
+    pc.add_argument("--config", default="")
+    pc.add_argument(
+        "--mode",
+        default="raw",
+        choices=["raw", "linear"],
+        help="raw: untouched scan values; linear: colour-normalised, no gamma",
+    )
+    pc.set_defaults(func=cmd_convert)
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(
+        prog="filmdev", description="develop scanned film strips (3F/.fff, 16-bit TIFF)"
+    )
+    build_parser(p)
+    args = p.parse_args(argv)
+    args.func(args)

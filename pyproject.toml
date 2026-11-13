@@ -1,0 +1,39 @@
+[project]
+name = "filmlab"
+version = "0.3.0"
+description = "Image processing suite: 3F/.fff film develop pipeline + LUT looks for digital photos"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "tifffile",
+    "Pillow",
+    "tomli-w",
+]
+
+[project.optional-dependencies]
+raw = ["rawpy"]
+dev = ["pytest", "ruff", "pre-commit"]
+
+[project.scripts]
+filmlab = "filmlab.cli:main"
+filmdev = "filmlab.film.cli:main"   # kept as an alias
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["filmlab", "filmlab.core", "filmlab.film", "filmlab.digi"]
+
+[tool.setuptools.package-data]
+filmlab = ["luts/*.cube"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

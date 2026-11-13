@@ -1,0 +1,87 @@
+"""Profile estimation: pedestal, film base, negative detection, white balance.
+
+All estimators run on downsampled float32 RGB so a whole roll analyses
+in seconds without full-resolution I/O.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+EPS = 1.0
+SAT = 0.95 * 65535.0
+SAT16 = 0.98 * 65535.0
+
+
+def estimate_pedestal(small: np.ndarray) -> np.ndarray:
+    """Scanner black floor per channel (low percentile; refined by gaps
+    when the scan is a strip — see :func:`gap_black`)."""
+    flat = small.reshape(-1, 3)
+    return np.percentile(flat, 0.1, axis=0)
+
+
+def gap_black(small: np.ndarray, gaps: list[tuple[int, int]]) -> np.ndarray | None:
+    """Effective film black per channel from unexposed gap rows.
+
+    For E-6 the reversal black carries a strong colour cast and must be
+    subtracted per channel. Returns None when no usable gaps exist.
+    """
+    if not gaps:
+        return None
+    _, w, _ = small.shape
+    c0, c1 = int(w * 0.10), int(w * 0.90)
+    parts = [small[a:b, c0:c1].reshape(-1, 3) for a, b in gaps if b - a >= 8]
+    if not parts:
+        return None
+    return np.median(np.concatenate(parts), axis=0)
+
+
+def estimate_base(small: np.ndarray, negative: bool) -> np.ndarray:
+    """Film base (Dmin) reference: brightest unsaturated pixels.
+
+    For C-41 negatives the clear base is red-led, so the red channel
+    picks it out; for positives any channel's bright tail works.
+    """
+    flat = small.reshape(-1, 3)
+    valid = flat[flat.max(axis=1) < SAT]
+    if len(valid) < 100:
+        valid = flat
+    if negative:
+        thr = np.percentile(valid[:, 0], 99.5)
+        sel = valid[valid[:, 0] >= thr]
+    else:
+        thr = np.percentile(valid.max(axis=1), 99.5)
+        sel = valid[valid.max(axis=1) >= thr]
+    base = np.median(sel, axis=0)
+    return np.clip(base, 1.0, None)
+
+
+def detect_type(base: np.ndarray) -> str:
+    """'c41' when the base shows the orange mask, else 'e6'."""
+    rb = base[0] / max(base[2], 1.0)
+    return "c41" if rb > 1.35 else "e6"
+
+
+def density(raw: np.ndarray, ped: np.ndarray, base: np.ndarray) -> np.ndarray:
+    """Log10 density relative to the film base; mask removal + inversion."""
+    lin = np.clip(raw - ped, EPS, None)
+    return np.clip(np.log10(base / lin), 0.0, None)
+
+
+def auto_wb(D: np.ndarray) -> np.ndarray:
+    """Grey-world gains from bright, near-neutral pixels (snow, sky, walls)."""
+    lum = D.mean(axis=2)
+    thr = np.percentile(lum, 80)
+    bright = D[lum >= thr]
+    if len(bright) < 100:
+        return np.ones(3)
+    spread = bright.max(axis=1) - bright.min(axis=1)
+    neutral = bright[spread <= np.percentile(spread, 50)]
+    m = neutral.mean(axis=0)
+    return np.clip(m.mean() / m, 0.6, 1.7)
+
+
+def wb_from_neutral(D: np.ndarray) -> np.ndarray:
+    """White balance from a user-picked neutral patch (median densities)."""
+    m = np.median(D.reshape(-1, 3), axis=0)
+    return np.clip(m.mean() / m, 0.5, 2.0)
