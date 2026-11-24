@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image
 
 from ..core import imgio
-from ..core.color import to_u8, to_u16
+from ..core.color import Grade, to_u8, to_u16, tone
 from ..core.lut import CubeLUT, find_lut
 
 READ_EXTS = {".jpg", ".jpeg", ".tif", ".tiff", ".png"}
@@ -41,6 +41,13 @@ def read_image(path: Path) -> np.ndarray:
     return np.asarray(img, dtype=np.float32) / 255.0
 
 
+def apply_grade(
+    img: np.ndarray, black_point: float = 0.0, contrast: float = 1.0, saturation: float = 1.0
+) -> np.ndarray:
+    """Light display-domain grading (lab scans often ship flat)."""
+    return tone(img, Grade(black_point=black_point, contrast=contrast, saturation=saturation))
+
+
 def apply_look(img: np.ndarray, lut: CubeLUT, strength: float = 1.0) -> np.ndarray:
     out = lut.apply(img)
     if strength < 1.0:
@@ -50,20 +57,25 @@ def apply_look(img: np.ndarray, lut: CubeLUT, strength: float = 1.0) -> np.ndarr
 
 def process_file(
     src: Path,
-    lut_name: str,
     out_dir: Path,
+    lut_name: str = "",
     strength: float = 1.0,
     fmt: str = "jpeg",
     quality: int = 92,
+    black_point: float = 0.0,
+    contrast: float = 1.0,
+    saturation: float = 1.0,
 ) -> Path:
-    lut_path = find_lut(lut_name)
-    if lut_path is None:
+    lut_path = find_lut(lut_name) if lut_name else None
+    if lut_name and lut_path is None:
         raise FileNotFoundError(f"LUT not found: {lut_name}")
-    lut = CubeLUT(lut_path)
     img = read_image(src)
-    out = apply_look(img, lut, strength)
+    out = apply_grade(img, black_point, contrast, saturation)
+    if lut_path is not None:
+        out = apply_look(out, CubeLUT(lut_path), strength)
     out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / f"{src.stem}_{Path(lut_path).stem}.{'tif' if fmt == 'tiff' else 'jpg'}"
+    suffix = f"_{lut_path.stem}" if lut_path is not None else "_graded"
+    dest = out_dir / f"{src.stem}{suffix}.{'tif' if fmt == 'tiff' else 'jpg'}"
     icc = imgio.srgb_icc()
     if fmt == "tiff":
         imgio.save_tiff(dest, to_u16(out), 0.0, icc)
