@@ -114,10 +114,15 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
     sprocket = fmt.sprocket if fmt else False
     bright, texture = _row_signals(small, sprocket)
 
-    # fog rows: saturated and texture-free (leader / tail light strike)
+    # fog rows: brighter than any *textured* content and texture-free
+    # (leader / tail light strike). Textured rows set the ceiling, so
+    # bright in-frame content (snow, sky) is never flagged; unexposed
+    # ends that only look bright and uniform are.
     t_floor, t_hi = np.percentile(texture, 10), np.percentile(texture, 90)
     tex_lo = t_floor + 0.08 * max(t_hi - t_floor, 1.0)
-    fog = (bright > SAT16) & (texture < tex_lo)
+    textured = texture >= tex_lo
+    fog_thr = float(np.percentile(bright[textured], 98)) if textured.any() else SAT16
+    fog = (bright > fog_thr) & (texture < tex_lo)
     if fog.any():
         res.notes.append(f"fog rows {int(fog.sum())} (ds) excluded")
 
@@ -196,10 +201,14 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
             if near_c:
                 c, src, conf = near_c[0], "detected", 1.0
             else:
-                lo, hi = max(int(slot - 0.45 * pitch_d), 0), min(int(slot + 0.45 * pitch_d), h)
-                if hi > lo and (tex_n[lo:hi].mean() > 0.18 or score[lo:hi].mean() > 0.18):
+                # Probe only the frame's centre band: thin/night frames
+                # score below the run threshold but well above blank film
+                # or masked fog across their middle; a full-slot mean would
+                # dilute them with neighbouring frame edges.
+                lo, hi = max(int(slot - 0.25 * pitch_d), 0), min(int(slot + 0.25 * pitch_d), h)
+                if hi > lo and (score[lo:hi].mean() > 0.10 or tex_n[lo:hi].mean() > 0.12):
                     c, src, conf = slot, "texture", 0.7
-                    res.notes.append(f"frame {i + 1}: dark frame recovered by texture")
+                    res.notes.append(f"frame {i + 1}: recovered by centre-band probe")
                 else:
                     continue
             start = max(int(c - frame_d / 2), 0)

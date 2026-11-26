@@ -61,21 +61,29 @@ def detect_type(small: np.ndarray) -> str:
 
     Strongest signal first: a negative's clear film (gaps, blank ends)
     is the brightest thing on the scan and has no texture, while a
-    positive's bright tail is textured scene content and its unexposed
-    film is dark. Otherwise fall back to the orange-mask ratio of the
-    bright tail (single-frame negatives).
+    positive's bright tail is textured scene content. BUT unexposed
+    reversal film and light-struck ends are also bright and uniform —
+    so the clear-film test only counts inside the strip (fog tails sit
+    at the very ends; negative gaps sit between frames). Otherwise fall
+    back to the orange-mask ratio of the bright tail.
 
-    Limitation: a strongly warm-toned positive with no clear-film rows
-    is ambiguous with an orange negative — pass --type explicitly.
+    Limitations: a strongly warm-toned positive, or a negative whose
+    clear film appears only at the ends, can confuse this — pass --type.
     """
-    lum = small.mean(axis=2)
+    _, w, _ = small.shape
+    # central window only: the holder masks the film edges dark, which
+    # would make even clear-film gap rows look "textured" full-width
+    core = small[:, int(w * 0.08) : int(w * 0.92)]
+    lum = core.mean(axis=2)
     row_mean = lum.mean(axis=1)
     row_spread = lum.std(axis=1)
+    h = len(row_mean)
     bright = row_mean >= np.percentile(row_mean, 99)
-    if bright.any():
-        floor = np.percentile(row_spread, 90)
-        if np.median(row_spread[bright]) < 0.25 * max(floor, 1.0):
-            return "c41"
+    floor = np.percentile(row_spread, 90)
+    interior = slice(int(h * 0.15), int(h * 0.85))
+    interior_bright = bright[interior] & (row_spread[interior] < 0.25 * max(floor, 1.0))
+    if interior_bright.any():
+        return "c41"
     base = estimate_base(small, negative=True)
     if base[0] / max(base[2], 1.0) > 1.35:
         return "c41"

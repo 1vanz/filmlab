@@ -55,8 +55,9 @@ def test_detect_type_orange_base_negative():
 def test_detect_type_neutral_clear_gaps_are_negative():
     img = np.full((60, 40, 3), 12000.0, np.float32)
     rng = np.random.default_rng(1)
-    img[20:40] += rng.random((20, 40, 3)).astype(np.float32) * 6000  # textured content
-    img[:8] = 50000.0  # bright uniform clear film (B&W gaps)
+    img[15:25] += rng.random((10, 40, 3)).astype(np.float32) * 6000  # frame A
+    img[35:48] += rng.random((13, 40, 3)).astype(np.float32) * 6000  # frame B
+    img[25:33] = 50000.0  # bright uniform clear film BETWEEN frames (interior)
     assert analysis.detect_type(img) == "c41"
 
 
@@ -67,6 +68,7 @@ def test_detect_type_neutral_textured_content_is_positive():
     shade = 0.5 + rng.random((20, 40, 1)).astype(np.float32) * 0.5
     img[20:40] = shade * np.array([52000.0, 51000.0, 50000.0], np.float32)
     img[:8] = 2500.0  # dark reversal gaps (E-6)
+    img[52:] = 50000.0  # bright uniform fog tail at the END only
     assert analysis.detect_type(img) == "e6"
 
 

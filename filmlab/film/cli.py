@@ -167,6 +167,19 @@ def _split_roll(args: argparse.Namespace) -> tuple[Roll, list[tuple[str, Image.I
                 ped = analysis.estimate_pedestal(small)
                 base = analysis.estimate_base(small, True)
                 split_input = analysis.density(small, ped, base)
+                # Opaque strip ends (tape) read near-black and would turn
+                # dense -> bright in density space; flatten texture-free
+                # near-pedestal rows to the base so they become gaps.
+                _, wds, _ = small.shape
+                core = small[:, int(wds * 0.08) : int(wds * 0.92)].mean(axis=2)
+                spread = core.std(axis=1)
+                tape = (core.mean(axis=1) < 1.5 * float(ped.max())) & (
+                    spread < 0.05 * max(float(np.percentile(spread, 90)), 1.0)
+                )
+                if tape.any():
+                    # density 0 == film base == gap, so the splitter
+                    # treats these rows as background
+                    split_input[tape] = 0.0
             else:
                 split_input = small
             rows, sources, gaps, dpi, notes = _geometry(sf, split_input, step, fmt)
