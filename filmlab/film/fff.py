@@ -17,15 +17,27 @@ import tifffile
 _SCAN_SUFFIXES = {".fff", ".tif", ".tiff"}
 
 
+_PREFERENCE = {".fff": 3, ".3fr": 2, ".tif": 1, ".tiff": 1}
+
+
 def scan_files(directory: str | Path) -> list[Path]:
-    """Input scan files in a roll directory, sorted."""
+    """Input scan files in a roll directory, sorted, one per scan stem.
+
+    An X5 export often leaves ``X.fff`` beside a converted ``X.tif`` of
+    the same scan — both are the same big-endian TIFF payload, so the
+    raw original wins and the duplicate is skipped.
+    """
     d = Path(directory)
-    files = [
-        p
-        for p in sorted(d.iterdir())
-        if p.suffix.lower() in _SCAN_SUFFIXES and not p.name.startswith(".")
-    ]
-    return files
+    by_stem: dict[str, Path] = {}
+    for p in sorted(d.iterdir()):
+        if p.suffix.lower() not in _SCAN_SUFFIXES or p.name.startswith("."):
+            continue
+        prev = by_stem.get(p.stem)
+        if prev is None or _PREFERENCE.get(p.suffix.lower(), 0) > _PREFERENCE.get(
+            prev.suffix.lower(), 0
+        ):
+            by_stem[p.stem] = p
+    return [by_stem[stem] for stem in sorted(by_stem)]
 
 
 class ScanFile:

@@ -92,3 +92,52 @@ def test_step_scaling_returns_fullres_coords():
     got = [(f.start + f.end) / 2 for f in res.frames]
     assert len(got) == 4
     assert np.allclose(got, centers, atol=24)
+
+
+def synth_density_strip(n_frames=4, thin=2):
+    """Density-space strip (c41 path): frames bright, clear film near 0,
+    plus a dense fogged leader like a real light-struck roll."""
+    fmt = FORMATS["645"]
+    w = 240
+    pitch = int(fmt.pitch * 4)  # 188
+    frame = int(fmt.frame_along * 4)  # 166
+    leader = pitch
+    total = leader + n_frames * pitch + pitch
+    rng = np.random.default_rng(11)
+    D = rng.random((total, w, 3)).astype(np.float32) * 0.02  # clear film noise
+    centers = []
+    for i in range(n_frames):
+        r0 = leader + i * pitch + (pitch - frame) // 2
+        level = 0.25 if i == thin else 0.55
+        # real frames have horizontal structure (a flat noise field would
+        # be indistinguishable from blank film by design)
+        ramp = np.linspace(0.55, 1.0, w, dtype=np.float32)[None, :, None]
+        D[r0 : r0 + frame] += level * (ramp + rng.random((frame, w, 3)).astype(np.float32) * 0.3)
+        centers.append((r0 + r0 + frame) / 2)
+    # Light-struck leader: far denser than any picture content (real fog
+    # sits at the top of the density scale) and smooth per row, not noisy.
+    fog_n = leader - 30
+    ramp = np.linspace(2.8, 3.2, fog_n, dtype=np.float32)[:, None, None]
+    D[:fog_n] += ramp + rng.random((fog_n, 1, 3)).astype(np.float32) * 0.01
+    return D, centers
+
+
+def test_density_space_strip_splits_all_frames():
+    """Regression: density input (0..1.5 range) must normalise correctly.
+
+    The old max(range, 1.0) divisor guard un-normalised density input, so
+    thin frames (D~0.25) scored below threshold while the fogged leader
+    passed — exactly the real-roll failure mode.
+    """
+    strip, centers = synth_density_strip()
+    res = S.split_strip(strip, step=1, fmt=FORMATS["645"])
+    assert len(res.frames) == 4, [f.source for f in res.frames]
+    got = [(f.start + f.end) / 2 for f in res.frames]
+    assert np.allclose(got, centers, atol=12)
+
+
+def test_density_space_fog_leader_is_not_the_only_frame():
+    strip, _ = synth_density_strip()
+    res = S.split_strip(strip, step=1, fmt=FORMATS["645"])
+    # thin frames must be detected by their own merit, not lost to the fog
+    assert any(f.start > 150 for f in res.frames)

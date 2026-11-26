@@ -50,6 +50,105 @@ def _row_signals(small: np.ndarray, sprocket: bool) -> tuple[np.ndarray, np.ndar
     return (np.convolve(bright, kernel, mode="same"), np.convolve(texture, kernel, mode="same"))
 
 
+def _flag_blank_frames(
+    frames: list[Frame], small: np.ndarray, texture: np.ndarray, res: SplitResult
+) -> list[Frame]:
+    """Flag (never remove) frames that look like unexposed / fogged film.
+
+    Blank film has almost no horizontal structure: its column profile is
+    flat (CV ~0.04 on real scans) while even a smooth night photo varies
+    noticeably. The two populations are close, so automatic removal is
+    unsafe — the frame is kept and reported, and the operator decides
+    from the contact sheet (or by deleting the frame from roll.toml).
+    """
+    if len(frames) < 2:
+        return frames
+    _, w, _ = small.shape
+    c0, c1 = int(w * 0.08), int(w * 0.92)
+    tex_med = [float(np.median(texture[f.start : f.end])) for f in frames]
+    norm = float(np.median(tex_med))
+    for i, (f, t) in enumerate(zip(frames, tex_med), 1):
+        seg = small[f.start : f.end, c0:c1].mean(axis=2)
+        col = seg.mean(axis=0) if seg.size else np.zeros(1)
+        cv = float(col.std() / max(abs(col.mean()), 1e-6))
+        if cv < 0.05 and (norm <= 0 or t < 0.5 * norm):
+            res.notes.append(
+                f"frame {i}: looks blank/fogged (column CV {cv:.3f}, "
+                f"texture {t:.3f} vs strip {norm:.3f}) — check the contact sheet"
+            )
+    return frames
+
+
+def _anchor_bounds_to_gaps(
+    frames: list[Frame], bright: np.ndarray, pitch_d: float, frame_d: float, h: int
+) -> list[Frame]:
+    """Place each interior frame edge on the measured inter-frame gap.
+
+    Prior-centred bounds drift by a few percent of the pitch, which on
+    density-space negatives shows up as a black band where the bound
+    reaches into the clear film. The gap centre is the brightness minimum
+    between two frame centres; the edge then sits half a gap away from it.
+    """
+    if len(frames) < 2:
+        return frames
+    gap_half = max((pitch_d - frame_d) / 2.0, 0.0)
+    k = max(3, int(pitch_d) // 20)
+    sm = np.convolve(bright.astype(np.float64), np.ones(k) / k, mode="same")
+    out = [Frame(f.start, f.end, f.source, f.confidence) for f in frames]
+    for i in range(len(out) - 1):
+        a, b = out[i], out[i + 1]
+        ca, cb = (a.start + a.end) / 2.0, (b.start + b.end) / 2.0
+        mid = (ca + cb) / 2.0
+        lo = int(max(mid - 0.3 * pitch_d, ca + 0.5 * frame_d))
+        hi = int(min(mid + 0.3 * pitch_d, cb - 0.5 * frame_d))
+        if hi - lo < 3:
+            continue
+        gc = lo + int(np.argmin(sm[lo:hi]))
+        a.end = int(round(gc - gap_half))
+        b.start = int(round(gc + gap_half))
+    for f in out:
+        f.start = max(f.start, 0)
+        f.end = min(f.end, h)
+        if f.end - f.start < frame_d * 0.5:
+            f.start, f.end = int(f.end - frame_d), f.end  # keep a sane length
+            f.start = max(f.start, 0)
+    return [f for f in out if f.end - f.start >= frame_d * 0.5]
+
+
+def _trim_gap_edges(
+    start: int, end: int, bright: np.ndarray, texture: np.ndarray
+) -> tuple[int, int]:
+    """Pull frame bounds off unexposed film that crept in at the edges.
+
+    Density-space negatives render clear film as black, so a bound that
+    reaches into the inter-frame gap shows up as a black band. Only rows
+    near the film base *and* texture-free are removed, at most 12% per
+    side, so bright low-contrast content (sky, snow) stays put.
+    """
+    if end - start < 16:
+        return start, end
+    seg_b = bright[start:end]
+    seg_t = texture[start:end]
+    b_hi = float(np.percentile(seg_b, 95))
+    t_hi = float(np.percentile(seg_t, 75))
+    if b_hi <= 0 or t_hi <= 0:
+        return start, end
+    b_bar, t_bar = 0.08 * b_hi, 0.12 * t_hi
+    limit = max(int(0.12 * (end - start)), 1)
+    lo, hi = start, end
+    for _ in range(limit):
+        if lo < hi and seg_b[lo - start] < b_bar and seg_t[lo - start] < t_bar:
+            lo += 1
+        else:
+            break
+    for _ in range(limit):
+        if hi > lo and seg_b[hi - 1 - start] < b_bar and seg_t[hi - 1 - start] < t_bar:
+            hi -= 1
+        else:
+            break
+    return lo, hi
+
+
 def _runs(mask: np.ndarray, h: int) -> list[list[int]]:
     out, i = [], 0
     while i < h:
@@ -119,7 +218,7 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
     # bright in-frame content (snow, sky) is never flagged; unexposed
     # ends that only look bright and uniform are.
     t_floor, t_hi = np.percentile(texture, 10), np.percentile(texture, 90)
-    tex_lo = t_floor + 0.08 * max(t_hi - t_floor, 1.0)
+    tex_lo = t_floor + 0.08 * max(t_hi - t_floor, 1e-6)
     textured = texture >= tex_lo
     fog_thr = float(np.percentile(bright[textured], 98)) if textured.any() else SAT16
     fog = (bright > fog_thr) & (texture < tex_lo)
@@ -131,8 +230,13 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
         b_floor, b_hi = np.percentile(bright[valid], 5), np.percentile(bright[valid], 95)
     else:
         b_floor, b_hi = np.percentile(bright, 5), np.percentile(bright, 95)
-    bright_n = np.clip((bright - b_floor) / max(b_hi - b_floor, 1.0), 0, 1)
-    tex_n = np.clip((texture - t_floor) / max(t_hi - t_floor, 1.0), 0, 1)
+    # Scale-agnostic normalisation: the input may be uint16-scale raw data
+    # or density values around 0..1.5, so the divisor guard must be a tiny
+    # epsilon, never 1.0 (which silently un-normalises density input).
+    b_range = max(b_hi - b_floor, 1e-6)
+    t_range = max(t_hi - t_floor, 1e-6)
+    bright_n = np.clip((bright - b_floor) / b_range, 0, 1)
+    tex_n = np.clip((texture - t_floor) / t_range, 0, 1)
     score = 0.55 * bright_n + 0.45 * tex_n
     score[fog] = 0.0
 
@@ -150,7 +254,7 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
             return True
         mb = float(np.median(bright[a:b]))
         mt = float(np.median(texture[a:b]))
-        return mb < b_floor * 1.8 and mt < tex_lo * 3.0
+        return (mb < b_floor + 0.12 * b_range) and (mt < tex_lo * 3.0)
 
     bridge = max(h // 100, int(0.45 * pitch0 / step)) if pitch0 else h // 100
     merged: list[list[int]] = []
@@ -206,7 +310,16 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
                 # or masked fog across their middle; a full-slot mean would
                 # dilute them with neighbouring frame edges.
                 lo, hi = max(int(slot - 0.25 * pitch_d), 0), min(int(slot + 0.25 * pitch_d), h)
-                if hi > lo and (score[lo:hi].mean() > 0.10 or tex_n[lo:hi].mean() > 0.12):
+                if hi > lo:
+                    band_tex = float(tex_n[lo:hi].mean())
+                    band_score = float(score[lo:hi].mean())
+                    # A real frame — however dark or thin — carries some
+                    # structure; blank or fogged film is bright but flat,
+                    # so brightness alone must never recover a slot.
+                    ok = band_tex > 0.10 or (band_score > 0.22 and band_tex > 0.04)
+                else:
+                    ok = False
+                if ok:
                     c, src, conf = slot, "texture", 0.7
                     res.notes.append(f"frame {i + 1}: recovered by centre-band probe")
                 else:
@@ -218,6 +331,25 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
             if end - start >= frame_d * 0.5:
                 final.append(Frame(start, end, src, conf))
         if final:
+            final = _anchor_bounds_to_gaps(final, bright, pitch_d, frame_d, h)
+            # trim after anchoring: gap rows re-enter bounds when the real
+            # gap is wider than the format prior
+            for f in final:
+                f.start, f.end = _trim_gap_edges(f.start, f.end, bright, texture)
+            # A frame cut off by the strip's end cannot be delivered whole
+            # (usually the leader's frame-number imprint, or a partial last
+            # exposure). Interior short frames are left to the blank check.
+            kept = []
+            for i, f in enumerate(final, 1):
+                at_edge = f.start <= 0.15 * frame_d or f.end >= h - 0.15 * frame_d
+                if at_edge and (f.end - f.start) < 0.75 * frame_d:
+                    res.notes.append(
+                        f"frame {i}: dropped — truncated by the strip end "
+                        f"({f.end - f.start}/{int(frame_d)} rows)"
+                    )
+                    continue
+                kept.append(f)
+            final = _flag_blank_frames(kept, small, texture, res)
             frames = [[f.start, f.end] for f in final]
 
     if not frames:

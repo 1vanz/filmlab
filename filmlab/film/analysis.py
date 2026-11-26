@@ -56,6 +56,26 @@ def estimate_base(small: np.ndarray, negative: bool) -> np.ndarray:
     return np.clip(base, 1.0, None)
 
 
+def estimate_base_orange(small: np.ndarray) -> np.ndarray:
+    """Film base for a colour negative: brightest pixels carrying the
+    orange-mask signature (R/B > 1.35).
+
+    A neutral light-leak band is often brighter than the real base and
+    would otherwise win the brightest-pixel race in :func:`estimate_base`,
+    shifting the whole density scale so that clear film reads as dense.
+    """
+    flat = small.reshape(-1, 3)
+    valid = flat[flat.max(axis=1) < SAT]
+    if len(valid) < 100:
+        valid = flat
+    rb = valid[:, 0] / np.maximum(valid[:, 2], 1.0)
+    orange = valid[rb > 1.35]
+    pool = orange if len(orange) >= 100 else valid
+    thr = np.percentile(pool[:, 0], 99.5)
+    sel = pool[pool[:, 0] >= thr]
+    return np.clip(np.median(sel, axis=0), 1.0, None)
+
+
 def detect_type(small: np.ndarray) -> str:
     """Classify a strip as a negative ('c41' path) or a positive ('e6').
 

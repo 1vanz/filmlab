@@ -158,7 +158,7 @@ def _profile_from(
         ped = analysis.estimate_pedestal(small)
         base = _base_from_gaps(small, gaps, ped)
         if base is None:
-            base = analysis.estimate_base(small, True)
+            base = analysis.estimate_base_orange(small)
         wb = analysis.auto_wb(analysis.density(small, ped, base))
         prof.pedestal = [round(float(v), 1) for v in ped]
         prof.base = [round(float(v), 1) for v in base]
@@ -205,9 +205,11 @@ def _split_roll(args: argparse.Namespace) -> tuple[Roll, list[tuple[str, Image.I
             if film_type == "c41":
                 # Negatives split in density space: frames turn bright, the
                 # clear base (gaps, blank ends) and light leaks turn dark,
-                # so the positive-polarity splitter applies unchanged.
+                # so the positive-polarity splitter applies unchanged. The
+                # base must carry the orange mask here, otherwise a neutral
+                # leak band sets the scale and gaps no longer read as empty.
                 ped = analysis.estimate_pedestal(small)
-                base = analysis.estimate_base(small, True)
+                base = analysis.estimate_base_orange(small)
                 split_input = analysis.density(small, ped, base)
                 # Opaque strip ends (tape) read near-black and would turn
                 # dense -> bright in density space; flatten texture-free
