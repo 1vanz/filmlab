@@ -63,9 +63,14 @@ def detect_type(base: np.ndarray) -> str:
 
 
 def density(raw: np.ndarray, ped: np.ndarray, base: np.ndarray) -> np.ndarray:
-    """Log10 density relative to the film base; mask removal + inversion."""
+    """Log10 density relative to the film base; mask removal + inversion.
+
+    Both the film base and the pixel values sit on the scanner pedestal,
+    so it is subtracted from each before the ratio (gaps -> D = 0).
+    """
     lin = np.clip(raw - ped, EPS, None)
-    return np.clip(np.log10(base / lin), 0.0, None)
+    ref = np.clip(base - ped, EPS, None)
+    return np.clip(np.log10(ref / lin), 0.0, None)
 
 
 def auto_wb(D: np.ndarray) -> np.ndarray:

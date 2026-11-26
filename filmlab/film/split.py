@@ -197,7 +197,7 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
                 c, src, conf = near_c[0], "detected", 1.0
             else:
                 lo, hi = max(int(slot - 0.45 * pitch_d), 0), min(int(slot + 0.45 * pitch_d), h)
-                if tex_n[lo:hi].mean() > 0.18 or score[lo:hi].mean() > 0.18:
+                if hi > lo and (tex_n[lo:hi].mean() > 0.18 or score[lo:hi].mean() > 0.18):
                     c, src, conf = slot, "texture", 0.7
                     res.notes.append(f"frame {i + 1}: dark frame recovered by texture")
                 else:

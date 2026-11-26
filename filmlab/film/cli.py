@@ -108,10 +108,11 @@ def _profile_from(
     if gaps is None:
         gaps = _gaps_from_frames(frames, height, step)
     if film_type == "c41":
-        ped = analysis.gap_black(small, gaps)
-        if ped is None:
-            ped = analysis.estimate_pedestal(small)
-            print("    note: no gaps; pedestal from low percentile (less reliable)")
+        # On a negative, inter-frame gaps are the *clear film base* (bright),
+        # not scanner black — so gaps never yield the pedestal. The pedestal
+        # is the strip's global black floor; the base comes from the
+        # brightest unsaturated pixels (gaps and light leaks excluded).
+        ped = analysis.estimate_pedestal(small)
         base = analysis.estimate_base(small, True)
         wb = analysis.auto_wb(analysis.density(small, ped, base))
         prof.pedestal = [round(float(v), 1) for v in ped]
