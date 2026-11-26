@@ -121,17 +121,26 @@ def density(raw: np.ndarray, ped: np.ndarray, base: np.ndarray) -> np.ndarray:
     return np.clip(np.log10(ref / lin), 0.0, None)
 
 
-def auto_wb(D: np.ndarray) -> np.ndarray:
-    """Grey-world gains from bright, near-neutral pixels (snow, sky, walls)."""
+def auto_wb(D: np.ndarray, damp: float = 0.75) -> np.ndarray:
+    """Grey-world gains from unclipped midtones.
+
+    Highlights are useless for colour: on a negative the brightest areas
+    sit at D = 0 and the clip erases the per-channel differences (that is
+    why a highlight-based estimate left real Portra scans cyan). Midtones
+    keep all three channels live. Gains are damped (``damp`` < 1) so a
+    genuinely tinted scene — sunset, dusk — is corrected only partway.
+    """
     lum = D.mean(axis=2)
-    thr = np.percentile(lum, 80)
-    bright = D[lum >= thr]
-    if len(bright) < 100:
+    pos = lum > 1e-4
+    if int(pos.sum()) < 500:
         return np.ones(3)
-    spread = bright.max(axis=1) - bright.min(axis=1)
-    neutral = bright[spread <= np.percentile(spread, 50)]
-    m = neutral.mean(axis=0)
-    return np.clip(m.mean() / m, 0.6, 1.7)
+    lo, hi = np.percentile(lum[pos], [40, 90])
+    sel = pos & (lum >= lo) & (lum <= hi)
+    if int(sel.sum()) < 200:
+        return np.ones(3)
+    m = D[sel].mean(axis=0)
+    gains = np.clip(m.mean() / np.maximum(m, 1e-6), 0.5, 2.0)
+    return np.clip(gains**damp, 0.5, 2.0)
 
 
 def wb_from_neutral(D: np.ndarray) -> np.ndarray:

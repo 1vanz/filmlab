@@ -78,3 +78,20 @@ def test_gap_black_median_of_gap_rows():
     out = analysis.gap_black(img, [(5, 15)])
     assert np.allclose(out, [1000.0, 1100.0, 1300.0])
     assert analysis.gap_black(img, []) is None
+
+
+def test_auto_wb_ignores_clipped_highlights():
+    """Highlights clip at D=0 and lose colour; midtones must drive WB."""
+    D = np.zeros((100, 100, 3), np.float32)
+    D[:60] = 0.0  # clipped highlight region (no colour info)
+    D[60:] = [0.20, 0.26, 0.34]  # midtones: blue-heavy -> needs warming
+    wb = analysis.auto_wb(D)
+    assert wb[0] > 1.1 and wb[2] < 0.9  # boosts red, cuts blue
+    assert 0.95 < wb[1] < 1.05  # green stays ~1
+
+
+def test_auto_wb_is_damped_not_full_neutralisation():
+    D = np.full((80, 80, 3), [0.2, 0.2, 0.4], np.float32)
+    wb = analysis.auto_wb(D)
+    # a full correction would be ~1.33 / 0.67; damping keeps it milder
+    assert 1.05 < wb[0] < 1.30 and 0.72 < wb[2] < 0.95
