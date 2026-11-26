@@ -86,14 +86,53 @@ def _geometry(sf: ScanFile, small: np.ndarray, step: int, fmt):
     return rows, sources, gaps, dpi, []
 
 
-def _gaps_from_frames(frames: list[list[int]], height: int, step: int) -> list[tuple[int, int]]:
-    """Black gaps between frames (ds coords) for lazy profile estimation."""
+def _gaps_from_frames(
+    frames: list[list[int]], height: int, step: int, include_edges: bool = False
+) -> list[tuple[int, int]]:
+    """Unexposed row ranges (ds coords): between frames, plus the strip's
+    lead/tail regions when the film shows its clear film there (negatives)."""
     h = height // step
     gap_min = max(h // 100, 6)
     ds = [[fr[0] // step, fr[1] // step] for fr in frames]
-    return [
-        (ds[i][1], ds[i + 1][0]) for i in range(len(ds) - 1) if ds[i + 1][0] - ds[i][1] >= gap_min
-    ]
+    out = []
+    prev = 0
+    for a, b in ds:
+        if a - prev >= gap_min:
+            out.append((prev, a))
+        prev = b
+    if include_edges and h - prev >= gap_min:
+        out.append((prev, h))
+    return out
+
+
+def _base_from_gaps(
+    small: np.ndarray, gaps: list[tuple[int, int]], ped: np.ndarray
+) -> np.ndarray | None:
+    """Film base from visible clear-film regions.
+
+    Each gap range votes with its median colour; ranges too dark to be
+    clear film (tape, ~pedestal) are dropped. Light-leak bands read
+    *bright but neutral*, so for colour negatives the orange-mask
+    signature (R/B > 1.35) filters them out; B&W negatives have many
+    consistent gaps and the median absorbs any odd one.
+    """
+    _, w, _ = small.shape
+    c0, c1 = int(w * 0.10), int(w * 0.90)
+    thr = 3.0 * float(np.mean(ped))
+    cands = []
+    for a, b in gaps or []:
+        if b - a < 8:
+            continue
+        med = np.median(small[a:b, c0:c1].reshape(-1, 3), axis=0)
+        if float(np.mean(med)) > thr:
+            cands.append(med)
+    if not cands:
+        return None
+    if len(cands) > 1:
+        orange = [c for c in cands if c[0] / max(c[2], 1.0) > 1.35]
+        if orange:
+            cands = orange
+    return np.median(np.stack(cands), axis=0)
 
 
 # ----------------------------------------------------------------- colour
@@ -109,14 +148,17 @@ def _profile_from(
 ) -> StripProfile:
     prof = StripProfile()
     if gaps is None:
-        gaps = _gaps_from_frames(frames, height, step)
+        gaps = _gaps_from_frames(frames, height, step, include_edges=(film_type == "c41"))
     if film_type == "c41":
-        # On a negative, inter-frame gaps are the *clear film base* (bright),
-        # not scanner black — so gaps never yield the pedestal. The pedestal
-        # is the strip's global black floor; the base comes from the
-        # brightest unsaturated pixels (gaps and light leaks excluded).
+        # The film base is most reliable where it is *visible*: clear
+        # inter-frame gaps and strip ends (bright, well above the scanner
+        # black — dark gaps are tape and must not be used). The orange
+        # filter rejects light-leak bands, which read bright but neutral.
+        # Brightest-unsaturated estimation is the last-resort fallback.
         ped = analysis.estimate_pedestal(small)
-        base = analysis.estimate_base(small, True)
+        base = _base_from_gaps(small, gaps, ped)
+        if base is None:
+            base = analysis.estimate_base(small, True)
         wb = analysis.auto_wb(analysis.density(small, ped, base))
         prof.pedestal = [round(float(v), 1) for v in ped]
         prof.base = [round(float(v), 1) for v in base]
@@ -222,7 +264,9 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     for strip in roll.strips:
         with ScanFile(Path(args.dir) / strip.file) as sf:
             small, step = sf.downsampled()
-            gaps = _gaps_from_frames(strip.frames, sf.height, step)
+            gaps = _gaps_from_frames(
+                strip.frames, sf.height, step, include_edges=(roll.film.type == "c41")
+            )
             dpi = strip.profile.dpi
             strip.profile = _profile_from(
                 small, roll.film.type, strip.frames, sf.height, step, gaps
@@ -258,7 +302,9 @@ def _develop_common(roll_dir: Path, config: Path, lowres: bool) -> None:
         with ScanFile(roll_dir / strip.file) as sf:
             small, step = sf.downsampled()
             if _needs_profile(roll.film.type, strip.profile):
-                gaps = _gaps_from_frames(strip.frames, sf.height, step)
+                gaps = _gaps_from_frames(
+                    strip.frames, sf.height, step, include_edges=(roll.film.type == "c41")
+                )
                 dpi = strip.profile.dpi
                 strip.profile = _profile_from(
                     small, roll.film.type, strip.frames, sf.height, step, gaps
