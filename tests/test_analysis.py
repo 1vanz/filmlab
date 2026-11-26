@@ -46,9 +46,28 @@ def test_estimate_base_ignores_saturated_light_leaks():
     assert abs(base[0] - 52000.0) < 100  # leak did not move the estimate
 
 
-def test_detect_type_orange_vs_neutral_base():
-    assert analysis.detect_type(np.array([52000.0, 41000.0, 33000.0])) == "c41"
-    assert analysis.detect_type(np.array([50000.0, 49000.0, 48000.0])) == "e6"
+def test_detect_type_orange_base_negative():
+    img = np.full((60, 40, 3), 8000.0, np.float32)
+    img[:8] = [52000.0, 41000.0, 33000.0]  # orange clear base (C-41 gaps)
+    assert analysis.detect_type(img) == "c41"
+
+
+def test_detect_type_neutral_clear_gaps_are_negative():
+    img = np.full((60, 40, 3), 12000.0, np.float32)
+    rng = np.random.default_rng(1)
+    img[20:40] += rng.random((20, 40, 3)).astype(np.float32) * 6000  # textured content
+    img[:8] = 50000.0  # bright uniform clear film (B&W gaps)
+    assert analysis.detect_type(img) == "c41"
+
+
+def test_detect_type_neutral_textured_content_is_positive():
+    img = np.full((60, 40, 3), 3000.0, np.float32)
+    rng = np.random.default_rng(2)
+    # neutral bright scene content with luminance texture (realistic slide)
+    shade = 0.5 + rng.random((20, 40, 1)).astype(np.float32) * 0.5
+    img[20:40] = shade * np.array([52000.0, 51000.0, 50000.0], np.float32)
+    img[:8] = 2500.0  # dark reversal gaps (E-6)
+    assert analysis.detect_type(img) == "e6"
 
 
 def test_gap_black_median_of_gap_rows():

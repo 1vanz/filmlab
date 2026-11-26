@@ -53,11 +53,14 @@ def _render(rgb: np.ndarray, film_type: str, profile: StripProfile, grade: Grade
     return x
 
 
-def _neutral_thumb(crop: np.ndarray) -> Image.Image:
+def _neutral_thumb(crop: np.ndarray, invert: bool = False) -> Image.Image:
     """Film-type-agnostic thumbnail (robust percentile stretch)."""
     lum = crop.mean(axis=2, keepdims=True)
     lo, hi = np.percentile(lum, 0.5), np.percentile(lum, 99.5)
-    x = np.repeat(np.clip((lum - lo) / max(hi - lo, 1.0), 0, 1) ** (1 / 2.2), 3, axis=2)
+    x = np.clip((lum - lo) / max(hi - lo, 1.0), 0, 1)
+    if invert:
+        x = 1.0 - x
+    x = np.repeat(x ** (1 / 2.2), 3, axis=2)
     return Image.fromarray(to_u8(x), "RGB")
 
 
@@ -134,7 +137,7 @@ def _needs_profile(film_type: str, profile: StripProfile) -> bool:
 
 
 def _detect_type(small: np.ndarray) -> str:
-    return analysis.detect_type(analysis.estimate_base(small, True))
+    return analysis.detect_type(small)
 
 
 # ---------------------------------------------------------------- commands
@@ -155,19 +158,33 @@ def _split_roll(args: argparse.Namespace) -> tuple[Roll, list[tuple[str, Image.I
         print(f"  {f.name}")
         with ScanFile(f) as sf:
             small, step = sf.downsampled()
-            rows, sources, gaps, dpi, notes = _geometry(sf, small, step, fmt)
+            if film_type == "auto":
+                film_type = _detect_type(small)
+            if film_type == "c41":
+                # Negatives split in density space: frames turn bright, the
+                # clear base (gaps, blank ends) and light leaks turn dark,
+                # so the positive-polarity splitter applies unchanged.
+                ped = analysis.estimate_pedestal(small)
+                base = analysis.estimate_base(small, True)
+                split_input = analysis.density(small, ped, base)
+            else:
+                split_input = small
+            rows, sources, gaps, dpi, notes = _geometry(sf, split_input, step, fmt)
             for note in notes:
                 print(f"    {note}")
             c0, c1 = splitmod.strip_column_bounds(small, rows)
             frames = [[a * step, b * step, c0 * step, c1 * step] for a, b in rows]
-            if film_type == "auto":
-                film_type = _detect_type(small)
             strip = Strip(file=f.name, frames=frames, frame_sources=sources)
             strip.profile.dpi = round(dpi, 1)
             roll.strips.append(strip)
             for i, (a, b) in enumerate(rows):
                 crop = small[a : min(b, small.shape[0]), c0:c1]
-                thumbs.append((f"{f.name}  f{i + 1} [{sources[i]}]", _neutral_thumb(crop)))
+                thumbs.append(
+                    (
+                        f"{f.name}  f{i + 1} [{sources[i]}]",
+                        _neutral_thumb(crop, invert=(film_type == "c41")),
+                    )
+                )
     roll.film.type = film_type
     return roll, thumbs, film_type
 

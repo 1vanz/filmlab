@@ -56,10 +56,30 @@ def estimate_base(small: np.ndarray, negative: bool) -> np.ndarray:
     return np.clip(base, 1.0, None)
 
 
-def detect_type(base: np.ndarray) -> str:
-    """'c41' when the base shows the orange mask, else 'e6'."""
-    rb = base[0] / max(base[2], 1.0)
-    return "c41" if rb > 1.35 else "e6"
+def detect_type(small: np.ndarray) -> str:
+    """Classify a strip as a negative ('c41' path) or a positive ('e6').
+
+    Strongest signal first: a negative's clear film (gaps, blank ends)
+    is the brightest thing on the scan and has no texture, while a
+    positive's bright tail is textured scene content and its unexposed
+    film is dark. Otherwise fall back to the orange-mask ratio of the
+    bright tail (single-frame negatives).
+
+    Limitation: a strongly warm-toned positive with no clear-film rows
+    is ambiguous with an orange negative — pass --type explicitly.
+    """
+    lum = small.mean(axis=2)
+    row_mean = lum.mean(axis=1)
+    row_spread = lum.std(axis=1)
+    bright = row_mean >= np.percentile(row_mean, 99)
+    if bright.any():
+        floor = np.percentile(row_spread, 90)
+        if np.median(row_spread[bright]) < 0.25 * max(floor, 1.0):
+            return "c41"
+    base = estimate_base(small, negative=True)
+    if base[0] / max(base[2], 1.0) > 1.35:
+        return "c41"
+    return "e6"
 
 
 def density(raw: np.ndarray, ped: np.ndarray, base: np.ndarray) -> np.ndarray:
