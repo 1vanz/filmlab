@@ -12,6 +12,15 @@ Stages are independent and composable: split a strip without colour
 work, export untouched crops for another tool, or run the whole develop.
 (The legacy `filmdev` command is kept as an alias for `filmlab film`.)
 
+![filmlab pipeline: a 120/645 C-41 strip split into frames, the orange
+mask removed, then graded](docs/pipeline.jpg)
+
+One Hasselblad X5 scan of a 120/645 C-41 strip: 4 frames detected
+automatically, the orange mask removed per channel in log density, then
+graded in `roll.toml`. The middle panel is what "correct but flat" looks
+like — density-domain inversion is linear, so a roll usually needs a
+small exposure/black-point lift (see *Flat results* below).
+
 ```
 filmlab/
 ├── core/    colour encoding, tone, .cube LUT engine, ICC IO, contact sheet
@@ -97,6 +106,30 @@ Everything `split`/`analyze` write is editable: frame bounds
 (`[[strip]] frames`, set the matching `frame_sources` entry to
 `"manual"`), `profile.*`, `grade.*`, `export.*`. Develop always honours
 the file, so a roll can be reproduced exactly later.
+
+### Flat results
+
+Negative inversion is linear in density, so a freshly developed roll can
+look grey, milky and under-saturated — no true blacks and a lot of
+near-white. That is a *tone* problem, not a look problem: a LUT alone
+will not fix it. Raise the black point and pull exposure down in
+`[grade]`, then re-run `preview` (a second or two):
+
+```toml
+[grade]
+exposure = 0.75      # 1.0 can sit too high after inversion + sRGB
+black_point = 0.06   # gives the shadows a floor
+contrast = 1.15
+saturation = 1.12
+```
+
+Values are scene dependent — judge on the contact sheet, not one frame.
+On a measured roll this moved the 5th percentile from 0.35 to 0.09 and
+near-white pixels from 20 % to 4 %, with interior clipping at 3 %.
+
+LUTs remain the *style* layer: apply them to the graded JPEGs with
+`filmlab lut apply` and keep the TIFF master neutral (leave
+`grade.lut` empty) so the look is easy to change later.
 
 ## LUT looks
 
