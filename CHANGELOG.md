@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and the project adheres to [Semantic Versioning](https://semver.org/).
+
+## [0.4.0] - 2026-11-27
+
+### Fixed
+
+- **Frame splitting on C-41 strips placed black bands along frame edges.**
+  Pitch was measured from detected frame centres (which a thin or lopsided
+  frame distorts) and boundaries were placed half a *prior* gap away from a
+  guessed gap centre. Pitch now comes from the measured unexposed gaps and
+  boundaries snap to them in either direction.
+- Blank-frame detection no longer flags hazy sky frames (needs column
+  CV < 0.03 and texture < 20 % of the strip).
+
+### Added
+
+- `film convert --mode raw|linear` for grading-free exports.
+- `lut apply` grading flags (`--black-point`, `--contrast`, `--saturation`)
+  with an optional LUT, so flat lab scans can be exported to JPEG directly.
+- RAW input (Nikon Z 6_2 verified) via `pip install ".[raw]"`.
+- 48 unit tests, ruff + pre-commit hooks, GitHub Actions CI.
+
+### Earlier work (same development cycle, pre-release)
+
+- Density-domain C-41 develop, E-6 linear develop, format registry,
+  roll.toml state, contact sheets, ICC-tagged TIFF/JPEG output.
+
+## Acknowledgements
+
+The density-domain develop model and the estimation heuristics follow
+[firenzemc/imaconfilm](https://github.com/firenzemc/imaconfilm) and
+darktable's negadoctor module. No code was copied; see README.
