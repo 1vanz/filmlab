@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -37,17 +38,25 @@ STRIP_ASPECT = 1.6
 
 
 def _render(rgb: np.ndarray, film_type: str, profile: StripProfile, grade: Grade) -> np.ndarray:
-    """Develop one frame to display-referred [0,1] RGB."""
+    """Develop one frame to display-referred [0,1] RGB.
+
+    White balance is the strip's measured gains (from ``analyze``)
+    composed with the operator tweak in ``[grade] wb`` (1,1,1 by
+    default): the profile neutralises the film's channel imbalance, the
+    grade value multiplies on top of it.
+    """
+    wb = np.asarray(profile.wb, np.float32) * np.asarray(grade.wb, np.float32)
+    effective = replace(grade, wb=tuple(float(v) for v in wb))
     if film_type == "c41":
         x = develop.develop_negative(
             rgb,
             np.asarray(profile.pedestal, np.float32),
             np.asarray(profile.base, np.float32),
-            grade,
+            effective,
         )
     else:
-        x = develop.develop_positive(rgb, np.asarray(profile.black, np.float32), grade)
-    lut = load_lut(grade)
+        x = develop.develop_positive(rgb, np.asarray(profile.black, np.float32), effective)
+    lut = load_lut(effective)
     if lut is not None:
         x = lut.apply(x)
     return x

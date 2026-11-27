@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Measured white balance is now applied.** `analyze` stored the
+  per-strip gains in `profile.wb` but `develop` only multiplied
+  `grade.wb` (default 1,1,1), so every roll was developed without white
+  balance — visible as a blue cast on C-41 rolls and as dead
+  `profile.wb` values in `roll.toml`. The two are now composed
+  (`profile.wb × grade.wb`), and `grade.wb` stays a user multiplier.
+
 ## [0.5.0] - 2026-11-27
 
 ### Added

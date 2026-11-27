@@ -42,3 +42,34 @@ def test_clear_film_is_black_and_dense_film_is_white():
     y = develop_negative(_synthetic(ped, base, d), ped, base, Grade())
     clear, dense = y[:50].mean(), y[-50:].mean()
     assert clear < 0.2 and dense > 0.8
+
+
+def test_strip_white_balance_is_applied_by_render():
+    """The measured per-strip WB must reach the develop call.
+
+    Regression: analyze stored profile.wb but develop only multiplied
+    grade.wb (default 1,1,1), so every roll was developed without white
+    balance — a visible blue cast on C-41 rolls.
+    """
+    import numpy as np
+
+    from filmlab.core.color import Grade
+    from filmlab.film.cli import _render
+    from filmlab.film.rollfile import StripProfile
+
+    rng = np.random.default_rng(2)
+    raw = rng.random((32, 32, 3)).astype(np.float32) * 30000 + 5000
+    prof_neutral = StripProfile(
+        pedestal=[3000.0, 3000.0, 3000.0],
+        base=[50000.0, 45000.0, 40000.0],
+        black=[3000.0, 3000.0, 3000.0],
+        wb=[1.0, 1.0, 1.0],
+    )
+    prof_warm = StripProfile(**{**prof_neutral.__dict__, "wb": [1.15, 1.0, 0.9]})
+
+    neutral = _render(raw, "c41", prof_neutral, Grade())
+    warm = _render(raw, "c41", prof_warm, Grade())
+    assert not np.allclose(neutral, warm)
+    # a bigger red gain warms the result
+    assert warm[..., 0].mean() > neutral[..., 0].mean()
+    assert warm[..., 2].mean() < neutral[..., 2].mean()
