@@ -21,6 +21,7 @@ class Film:
     format: str = ""  # 135 | 135hf | 645 | 66 | 67 | 69 | custom:...
     stock: str = ""
     camera: str = ""
+    ratio: float = 0.0  # width/height override; 0 = the film gate's own ratio
 
 
 @dataclass

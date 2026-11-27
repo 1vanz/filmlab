@@ -4,6 +4,25 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-11-27
+
+### Added
+
+- **Border removal**: `analyze` trims the scanner's white holder margin
+  and the film's black edge off every frame, then centre-crops to the
+  film-gate ratio. Detection is anchored on the dark band (white margin
+  -> transition -> black edge -> picture) and aggregated across the
+  strip, since the gate sits at a fixed position.
+- **Ratio override**: `--ratio 4:3` (stored as `film.ratio`), for a
+  strict 4:3 delivery instead of the gate's 56:41.5.
+- `film convert --mode raw|linear` and `roll.toml` grade preservation
+  across re-analysis (no longer resets a tuned `[grade]`).
+
+### Fixed
+
+- Frame boundaries no longer leave black bands: pitch is measured from
+  the unexposed gaps and edges snap to them (see 0.4.0 note below).
+
 ## [0.4.0] - 2026-11-27
 
 ### Fixed

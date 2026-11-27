@@ -122,7 +122,9 @@ the file, so a roll can be reproduced exactly later.
   must not decide the crop;
 - a 0.3 % pad is added on every side (a sliver of edge is worse than a
   slightly tighter crop), then the box is centre-cropped to
-  `frame_across / frame_along` (56:41.5 for 645 ≈ 4:3).
+  `frame_across / frame_along` (56:41.5 for 645 ≈ 4:3);
+- `--ratio 4:3` (or `1.333`) overrides that ratio; it is stored as
+  `film.ratio` in roll.toml so later runs keep it.
 
 Frame bounds stay in `roll.toml`, so anything can be overridden by hand.
 

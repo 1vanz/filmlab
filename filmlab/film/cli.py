@@ -185,6 +185,17 @@ def _detect_type(small: np.ndarray) -> str:
 # ---------------------------------------------------------------- commands
 
 
+def _parse_ratio(text: str) -> float:
+    """ "4:3", "1.333" or "" -> width/height (0 = use the gate ratio)."""
+    text = (text or "").strip()
+    if not text:
+        return 0.0
+    if ":" in text:
+        a, _, b = text.partition(":")
+        return float(a) / float(b)
+    return float(text)
+
+
 def _split_roll(args: argparse.Namespace) -> tuple[Roll, list[tuple[str, Image.Image]], str]:
     """Shared split stage for `split` and `analyze`."""
     roll_dir = Path(args.dir)
@@ -193,6 +204,7 @@ def _split_roll(args: argparse.Namespace) -> tuple[Roll, list[tuple[str, Image.I
         sys.exit(f"no .fff/.tif scans found in {roll_dir}")
     fmt = get_format(args.format)
     roll = Roll(film=Film(format=args.format or "", stock=args.stock, camera=args.camera))
+    roll.film.ratio = _parse_ratio(getattr(args, "ratio", ""))
     # Re-analysing a roll must not throw away the grade the operator tuned:
     # only geometry and colour profiles are re-derived here.
     cfg = Path(args.out) if getattr(args, "out", "") else roll_dir / "roll.toml"
@@ -207,6 +219,7 @@ def _split_roll(args: argparse.Namespace) -> tuple[Roll, list[tuple[str, Image.I
             roll.film.stock = roll.film.stock or prev.film.stock
             roll.film.camera = roll.film.camera or prev.film.camera
             roll.film.format = roll.film.format or prev.film.format
+            roll.film.ratio = roll.film.ratio or prev.film.ratio
     film_type = args.type
     thumbs: list[tuple[str, Image.Image]] = []
     print(f"roll: {roll_dir.name}  ({len(files)} scan file(s))")
@@ -274,7 +287,7 @@ def cmd_split(args: argparse.Namespace) -> None:
 
 
 def _trim_frame_borders(
-    strip: Strip, small: np.ndarray, step: int, film_type: str, fmt, grade: Grade
+    strip: Strip, small: np.ndarray, step: int, film_type: str, ratio: float, grade: Grade
 ) -> int:
     """Crop the scan border off every frame and lock the film-gate ratio.
 
@@ -291,7 +304,6 @@ def _trim_frame_borders(
     """
     extra_y = max(int(round(0.003 * small.shape[0])), 1)
     extra_x = max(int(round(0.003 * small.shape[1])), 1)
-    ratio = fmt.frame_across / fmt.frame_along if fmt else None
 
     insets: list[tuple[int, int, int, int]] = []
     renders: list[np.ndarray] = []
@@ -336,6 +348,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     roll, _, film_type = _split_roll(args)
     print(f"  film type: {film_type}")
     fmt = get_format(roll.film.format)
+    ratio = roll.film.ratio or (fmt.frame_across / fmt.frame_along if fmt else 0.0)
     for strip in roll.strips:
         with ScanFile(Path(args.dir) / strip.file) as sf:
             small, step = sf.downsampled()
@@ -347,7 +360,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                 small, roll.film.type, strip.frames, sf.height, step, gaps
             )
             strip.profile.dpi = dpi
-            changed = _trim_frame_borders(strip, small, step, roll.film.type, fmt, roll.grade)
+            changed = _trim_frame_borders(strip, small, step, roll.film.type, ratio, roll.grade)
             print(
                 f"    {strip.file}: black={strip.profile.black} wb={strip.profile.wb}"
                 + (f"  (border-trimmed {changed} frame(s))" if changed else "")
@@ -503,12 +516,18 @@ def build_parser(p: argparse.ArgumentParser) -> None:
     common(ps)
     ps.add_argument("--type", default="auto", choices=["auto", "c41", "e6"])
     ps.add_argument("--out", default="", help="roll.toml path (default DIR/roll.toml)")
+    ps.add_argument("--ratio", default="", help="frame ratio override, e.g. 4:3")
     ps.set_defaults(func=cmd_split)
 
     pa = sub.add_parser("analyze", help="split + colour profile estimation")
     common(pa)
     pa.add_argument("--type", default="auto", choices=["auto", "c41", "e6"])
     pa.add_argument("--out", default="", help="roll.toml path (default DIR/roll.toml)")
+    pa.add_argument(
+        "--ratio",
+        default="",
+        help="frame ratio override, e.g. 4:3 or 1.333 (default: the gate's own across/along ratio)",
+    )
     pa.set_defaults(func=cmd_analyze)
 
     pp = sub.add_parser("preview", help="fast low-res render of the current roll.toml")
