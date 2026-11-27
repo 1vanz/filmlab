@@ -156,10 +156,23 @@ Tests cover the colour maths, the .cube engine, the format registry,
 roll.toml roundtrips, and the frame splitter on synthetic strips
 (including a dark night frame and a light-struck tail — the hard case).
 
-## Pre-publish checklist (GitHub)
+## Release process
 
-- [x] Licence: MIT
-- [x] Tests + ruff + pre-commit + CI (`.github/workflows/ci.yml`)
-- [ ] Short description + a before/after sample image (film strip ->
-      developed contact sheet) once real C-41 rolls are tested
-- [ ] Push after the real-roll verification
+Releases follow semantic versioning; `CHANGELOG.md` is the source of truth.
+
+```bash
+# 1. land changes with tests green
+pytest -q && ruff check . && ruff format --check .
+# 2. bump the version in pyproject.toml, add a CHANGELOG entry
+# 3. build and validate the artefacts
+python -m build && twine check dist/*
+# 4. tag and publish
+git tag -a vX.Y.Z -m "filmlab X.Y.Z" && git push origin main vX.Y.Z
+gh release create vX.Y.Z dist/* --title "filmlab X.Y.Z" --notes-file notes.md
+# 5. open the next cycle
+#    version = "X.Y.(Z+1).dev0"
+```
+
+Install from a release: download the wheel from
+[Releases](https://github.com/1vanz/filmlab/releases) and
+`pip install filmlab-X.Y.Z-py3-none-any.whl` (not on PyPI yet).
