@@ -1,6 +1,6 @@
 [project]
 name = "filmlab"
-version = "0.5.1"
+version = "0.6.0.dev0"
 description = "Image processing suite: 3F/.fff film develop pipeline + LUT looks for digital photos"
 readme = "README.md"
 license = { file = "LICENSE" }
