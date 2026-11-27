@@ -193,6 +193,20 @@ def _split_roll(args: argparse.Namespace) -> tuple[Roll, list[tuple[str, Image.I
         sys.exit(f"no .fff/.tif scans found in {roll_dir}")
     fmt = get_format(args.format)
     roll = Roll(film=Film(format=args.format or "", stock=args.stock, camera=args.camera))
+    # Re-analysing a roll must not throw away the grade the operator tuned:
+    # only geometry and colour profiles are re-derived here.
+    cfg = Path(args.out) if getattr(args, "out", "") else roll_dir / "roll.toml"
+    if cfg.exists():
+        try:
+            prev = rollfile.load(cfg)
+        except Exception:
+            prev = None
+        if prev is not None:
+            roll.grade = prev.grade
+            roll.export = prev.export
+            roll.film.stock = roll.film.stock or prev.film.stock
+            roll.film.camera = roll.film.camera or prev.film.camera
+            roll.film.format = roll.film.format or prev.film.format
     film_type = args.type
     thumbs: list[tuple[str, Image.Image]] = []
     print(f"roll: {roll_dir.name}  ({len(files)} scan file(s))")
@@ -259,10 +273,69 @@ def cmd_split(args: argparse.Namespace) -> None:
     )
 
 
+def _trim_frame_borders(
+    strip: Strip, small: np.ndarray, step: int, film_type: str, fmt, grade: Grade
+) -> int:
+    """Crop the scan border off every frame and lock the film-gate ratio.
+
+    Two kinds of border survive splitting: the scanner's white holder
+    margin and the unexposed film edge, which a negative renders as a
+    dark, nearly flat band a few percent wide. Detection runs per frame
+    on a render with the roll's grade (a neutral render under-detects,
+    since the grade darkens a mid-grey edge to near-black), but the gate
+    sits in a fixed position on the film, so the *widest* inset found in
+    the strip is applied to every frame — a per-frame choice leaves a
+    band wherever content happened to look like an edge. A small pad is
+    added on top and the box is centre-cropped to the format's
+    across/along ratio.
+    """
+    extra_y = max(int(round(0.003 * small.shape[0])), 1)
+    extra_x = max(int(round(0.003 * small.shape[1])), 1)
+    ratio = fmt.frame_across / fmt.frame_along if fmt else None
+
+    insets: list[tuple[int, int, int, int]] = []
+    renders: list[np.ndarray] = []
+    for fr in strip.frames:
+        r0, r1 = fr[0] // step, min(fr[1] // step, small.shape[0])
+        c0 = fr[2] // step if len(fr) > 3 else 0
+        c1 = min(fr[3] // step, small.shape[1]) if len(fr) > 3 else small.shape[1]
+        crop = small[r0:r1, c0:c1]
+        if crop.size == 0:
+            continue
+        render = _render(crop, film_type, strip.profile, grade)
+        renders.append(render)
+        insets.append(splitmod.border_insets(render))
+    if not insets:
+        return 0
+    # rows: widest seen (a frame's own content must not shrink the crop);
+    # columns: median profile across frames (fixed gate position)
+    pt = max(i[0] for i in insets) + extra_y
+    pb = max(i[1] for i in insets) + extra_y
+    pl, pr = splitmod.border_column_insets(renders)
+    pl += extra_x
+    pr += extra_x
+
+    changed = 0
+    for fr in strip.frames:
+        top = fr[0] + pt * step
+        bottom = fr[1] - pb * step
+        left = (fr[2] if len(fr) > 3 else 0) + pl * step
+        right = (fr[3] if len(fr) > 3 else small.shape[1] * step) - pr * step
+        if bottom - top < 32 * step or right - left < 32 * step:
+            continue
+        if ratio:
+            top, bottom, left, right = splitmod.fit_aspect((top, bottom, left, right), ratio)
+        new = [int(top), int(bottom), int(left), int(right)]
+        if new != fr:
+            changed += 1
+            fr[:] = new
+    return changed
+
+
 def cmd_analyze(args: argparse.Namespace) -> None:
     roll, _, film_type = _split_roll(args)
     print(f"  film type: {film_type}")
-    thumbs: list[tuple[str, Image.Image]] = []
+    fmt = get_format(roll.film.format)
     for strip in roll.strips:
         with ScanFile(Path(args.dir) / strip.file) as sf:
             small, step = sf.downsampled()
@@ -274,7 +347,15 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                 small, roll.film.type, strip.frames, sf.height, step, gaps
             )
             strip.profile.dpi = dpi
-            print(f"    {strip.file}: black={strip.profile.black} wb={strip.profile.wb}")
+            changed = _trim_frame_borders(strip, small, step, roll.film.type, fmt, roll.grade)
+            print(
+                f"    {strip.file}: black={strip.profile.black} wb={strip.profile.wb}"
+                + (f"  (border-trimmed {changed} frame(s))" if changed else "")
+            )
+    thumbs: list[tuple[str, Image.Image]] = []
+    for strip in roll.strips:
+        with ScanFile(Path(args.dir) / strip.file) as sf:
+            small, step = sf.downsampled()
             for i, fr in enumerate(strip.frames):
                 r0, r1 = fr[0] // step, min(fr[1] // step, small.shape[0])
                 cc0, cc1 = (
@@ -283,7 +364,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                     else (0, small.shape[1])
                 )
                 crop = small[r0:r1, cc0:cc1]
-                x = _render(crop, roll.film.type, strip.profile, Grade())
+                x = _render(crop, roll.film.type, strip.profile, roll.grade)
                 src = strip.frame_sources[i] if i < len(strip.frame_sources) else "?"
                 thumbs.append((f"{strip.file}  f{i + 1} [{src}]", Image.fromarray(to_u8(x), "RGB")))
     out_toml = Path(args.out) if args.out else Path(args.dir) / "roll.toml"

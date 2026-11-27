@@ -418,3 +418,120 @@ def split_strip(
     res.gaps = gaps
     res.frames = [Frame(a * step, b * step, "detected") for a, b in frames]
     return res
+
+
+def _is_dark_band(vec: np.ndarray) -> bool:
+    """A line inside the unexposed film edge: dark and mostly uniform.
+
+    On a developed negative the clear film edge inverts to near-black
+    (median ~0.03) with almost nothing bright in it.
+    """
+    return float(np.median(vec)) < 0.12 and float((vec < 0.25).mean()) > 0.70
+
+
+def _band_inset(lines: list[np.ndarray], cap: int, search: int) -> int:
+    """How many lines to cut from this edge.
+
+    The scan border is a white holder margin, a one- or two-line
+    transition, then the dark film edge. Rather than walking until the
+    first non-blank line (which stops on that mid-grey transition), find
+    the dark band within ``search`` lines of the edge, then cut straight
+    through it. If no band is found the picture runs to the edge and
+    nothing is cut.
+    """
+    start = None
+    for i in range(min(search, cap)):
+        if _is_dark_band(lines[i]):
+            start = i
+            break
+    if start is None:
+        return 0
+    n = start
+    while n < cap and _is_dark_band(lines[n]):
+        n += 1
+    return n
+
+
+def border_insets(
+    img: np.ndarray, max_frac: float = 0.10, search_frac: float = 0.06
+) -> tuple[int, int, int, int]:
+    """Insets (top, bottom, left, right) that remove the scan border.
+
+    ``img`` is a developed float RGB frame in [0, 1].
+    """
+    lum = img.mean(axis=2)
+    h, w = lum.shape
+    cy0, cy1 = int(h * 0.3), int(h * 0.7)
+    cx0, cx1 = int(w * 0.3), int(w * 0.7)
+    cap_y, cap_x = max(int(h * max_frac), 1), max(int(w * max_frac), 1)
+    srch_y, srch_x = max(int(h * search_frac), 1), max(int(w * search_frac), 1)
+
+    rows = [lum[i, cx0:cx1] for i in range(h)]
+    cols_l = [lum[cy0:cy1, i] for i in range(w)]
+    cols_r = [lum[cy0:cy1, w - 1 - i] for i in range(w)]
+    return (
+        _band_inset(rows, cap_y, srch_y),
+        _band_inset(rows[::-1], cap_y, srch_y),
+        _band_inset(cols_l, cap_x, srch_x),
+        _band_inset(cols_r, cap_x, srch_x),
+    )
+
+
+def border_column_insets(
+    renders: list[np.ndarray], max_frac: float = 0.10, search_frac: float = 0.06
+) -> tuple[int, int]:
+    """(left, right) insets from the median column profile across frames.
+
+    The film gate sits at a fixed position, so every frame of a strip
+    shows the same border columns; aggregating over frames keeps one
+    frame's odd edge (a bright sliver, a dark subject) from deciding the
+    crop on its own.
+    """
+    if not renders:
+        return 0, 0
+    med, dark = [], []
+    for img in renders:
+        lum = img.mean(axis=2)
+        h, w = lum.shape
+        band = lum[int(h * 0.3) : int(h * 0.7)]
+        med.append(np.median(band, axis=0))
+        dark.append((band < 0.25).mean(axis=0))
+    med = np.median(np.stack(med), axis=0)
+    dark = np.median(np.stack(dark), axis=0)
+    w = len(med)
+    cap = max(int(w * max_frac), 1)
+    srch = max(int(w * search_frac), 1)
+
+    def is_dark(i: int) -> bool:
+        return bool(med[i] < 0.12 and dark[i] > 0.70)
+
+    def inset(order: range) -> int:
+        idx = list(order)
+        start = next((n for n, i in enumerate(idx[:srch]) if is_dark(i)), None)
+        if start is None:
+            return 0
+        n = start
+        while n < cap and is_dark(idx[n]):
+            n += 1
+        return n
+
+    return inset(range(w)), inset(range(w - 1, -1, -1))
+
+
+def fit_aspect(box: tuple[int, int, int, int], ratio: float) -> tuple[int, int, int, int]:
+    """Centre-crop (never extend) a (top, bottom, left, right) box to ratio.
+
+    ``ratio`` is width/height (film gate across/along), so every frame of
+    a roll comes out the same shape after border trimming.
+    """
+    top, bottom, left, right = box
+    h, w = bottom - top, right - left
+    if h <= 0 or w <= 0 or ratio <= 0:
+        return box
+    if w / h > ratio:
+        target_w = int(round(h * ratio))
+        dx = (w - target_w) // 2
+        return top, bottom, left + dx, right - (w - target_w - dx)
+    target_h = int(round(w / ratio))
+    dy = (h - target_h) // 2
+    return top + dy, bottom - (h - target_h - dy), left, right

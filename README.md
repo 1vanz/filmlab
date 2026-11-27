@@ -16,10 +16,13 @@ work, export untouched crops for another tool, or run the whole develop.
 mask removed, then graded](docs/pipeline.jpg)
 
 One Hasselblad X5 scan of a 120/645 C-41 strip: 4 frames detected
-automatically, the orange mask removed per channel in log density, then
-graded in `roll.toml`. The middle panel is what "correct but flat" looks
-like — density-domain inversion is linear, so a roll usually needs a
-small exposure/black-point lift (see *Flat results* below).
+automatically, the scanner margin and the film's black edge trimmed, the
+orange mask removed per channel in log density, then graded in
+`roll.toml`. Each frame is centre-cropped to the film gate's 56:41.5
+ratio, so a roll delivers as a consistent set. The middle panel is what
+"correct but flat" looks like — density-domain inversion is linear, so a
+roll usually needs a small exposure/black-point lift (see *Flat results*
+below).
 
 ```
 filmlab/
@@ -106,6 +109,22 @@ Everything `split`/`analyze` write is editable: frame bounds
 (`[[strip]] frames`, set the matching `frame_sources` entry to
 `"manual"`), `profile.*`, `grade.*`, `export.*`. Develop always honours
 the file, so a roll can be reproduced exactly later.
+
+### Framing
+
+`analyze` also removes the scan border and locks the frame ratio:
+
+- the scanner's white holder margin and the film's black edge are found on
+  a render with the roll's grade (a neutral render under-detects, because
+  the grade darkens a mid-grey edge to near-black);
+- rows use the widest inset seen on the strip, columns the median profile
+  across its frames — the gate sits at a fixed position, so one odd frame
+  must not decide the crop;
+- a 0.3 % pad is added on every side (a sliver of edge is worse than a
+  slightly tighter crop), then the box is centre-cropped to
+  `frame_across / frame_along` (56:41.5 for 645 ≈ 4:3).
+
+Frame bounds stay in `roll.toml`, so anything can be overridden by hand.
 
 ### Flat results
 

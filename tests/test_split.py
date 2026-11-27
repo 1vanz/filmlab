@@ -195,3 +195,48 @@ def test_pitch_comes_from_gap_spacing():
     res = S.split_strip(D, step=1, fmt=FORMATS["645"])
     assert res.pitch_px is not None
     assert abs(res.pitch_px - 188) <= 6
+
+
+def test_border_insets_removes_white_margin_and_black_edge():
+    """Scanner white margin + film black edge must both go."""
+    img = np.full((200, 280, 3), 0.99, np.float32)  # white holder margin
+    img[6:194, 12:268] = 0.0  # black film edge
+    img[14:186, 20:260] = 0.45  # picture
+    img[14:40, 20:260] = 0.72  # brighter sky band
+    top, bottom, left, right = S.border_insets(img)
+    assert abs(top - 14) <= 2 and abs(bottom - 14) <= 2
+    assert abs(left - 20) <= 2 and abs(right - 20) <= 2
+
+
+def test_border_insets_leaves_a_full_bleed_picture_alone():
+    rng = np.random.default_rng(5)
+    img = rng.random((120, 160, 3)).astype(np.float32) * 0.6 + 0.2
+    assert S.border_insets(img) == (0, 0, 0, 0)
+
+
+def test_border_insets_is_capped():
+    img = np.zeros((100, 100, 3), np.float32)  # entirely film edge
+    top, bottom, left, right = S.border_insets(img, max_frac=0.10)
+    assert top == bottom == left == right == 10
+
+
+def test_border_insets_leaves_a_white_frame_alone():
+    """A white image is a white picture, not a holder margin."""
+    img = np.full((100, 100, 3), 1.0, np.float32)
+    assert S.border_insets(img) == (0, 0, 0, 0)
+
+
+def test_fit_aspect_crops_wider_side_and_centres():
+    top, bottom, left, right = S.fit_aspect((0, 100, 0, 140), 56 / 41.5)
+    assert abs(right - left - round(100 * 56 / 41.5)) <= 1
+    assert (left, 140 - right) == (2, 3)
+
+
+def test_fit_aspect_crops_height_when_too_tall():
+    top, bottom, left, right = S.fit_aspect((0, 200, 0, 100), 56 / 41.5)
+    assert abs(bottom - top - round(100 * 41.5 / 56)) <= 1
+    assert top > 0 and bottom < 200
+
+
+def test_fit_aspect_keeps_matching_box():
+    assert S.fit_aspect((0, 135, 0, 182), 182 / 135) == (0, 135, 0, 182)
