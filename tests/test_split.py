@@ -141,3 +141,57 @@ def test_density_space_fog_leader_is_not_the_only_frame():
     res = S.split_strip(strip, step=1, fmt=FORMATS["645"])
     # thin frames must be detected by their own merit, not lost to the fog
     assert any(f.start > 150 for f in res.frames)
+
+
+def synth_density_strip_gaps():
+    """Density-polarity strip with known gap positions and an uneven frame.
+
+    Frame 2 carries its content only in the upper half, so a run-based
+    frame centre sits well above the true slot centre — the case where
+    anchoring to detected centres used to place edges inside the gap.
+    """
+    fmt = FORMATS["645"]
+    w = int(fmt.film_width * PX_PER_MM)
+    pitch, frame = 188, 166
+    leader = 94
+    gaps = []
+    total = leader + 4 * pitch + 30
+    rng = np.random.default_rng(11)
+    D = np.zeros((total, w, 3), np.float32)  # 0 == unexposed film
+    for i in range(4):
+        r0 = leader + i * pitch
+        r1 = r0 + frame
+        D[r0:r1] = rng.random((r1 - r0, w, 3)).astype(np.float32) * 0.8 + 0.4
+        gaps.append((r0, r1))
+    # frame 2: a thin, grainy bottom half — scores below the run
+    # threshold (so its detected run ends early) yet still textured, so it
+    # is *not* unexposed film and must survive the gap trim
+    r0, r1 = gaps[1]
+    mid = r0 + (r1 - r0) // 2
+    D[mid:r1] = 0.02 + rng.random((r1 - mid, w, 3)).astype(np.float32) * 0.12
+    c0, c1 = int(w * 0.08), int(w * 0.92)
+    D[:, :c0] = 0.0
+    D[:, c1:] = 0.0
+    return D, gaps
+
+
+def test_frame_edges_snap_to_measured_gaps():
+    """Regression: edges must sit on the gap runs, not drift into them.
+
+    A black band along the frame edge is the visible symptom of the old
+    gap_half/argmin anchoring, which was written for the wrong polarity.
+    """
+    D, gaps = synth_density_strip_gaps()
+    res = S.split_strip(D, step=1, fmt=FORMATS["645"])
+    assert len(res.frames) == 4
+    for f, (r0, r1) in zip(res.frames, gaps):
+        assert abs(f.start - r0) <= 4, (f.start, r0)
+        assert abs(f.end - r1) <= 4, (f.end, r1)
+
+
+def test_pitch_comes_from_gap_spacing():
+    """Gap centres are set by film advance, so pitch must be measured there."""
+    D, gaps = synth_density_strip_gaps()
+    res = S.split_strip(D, step=1, fmt=FORMATS["645"])
+    assert res.pitch_px is not None
+    assert abs(res.pitch_px - 188) <= 6

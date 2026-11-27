@@ -71,7 +71,7 @@ def _flag_blank_frames(
         seg = small[f.start : f.end, c0:c1].mean(axis=2)
         col = seg.mean(axis=0) if seg.size else np.zeros(1)
         cv = float(col.std() / max(abs(col.mean()), 1e-6))
-        if cv < 0.05 and (norm <= 0 or t < 0.5 * norm):
+        if cv < 0.03 and (norm <= 0 or t < 0.2 * norm):
             res.notes.append(
                 f"frame {i}: looks blank/fogged (column CV {cv:.3f}, "
                 f"texture {t:.3f} vs strip {norm:.3f}) — check the contact sheet"
@@ -79,70 +79,95 @@ def _flag_blank_frames(
     return frames
 
 
+def _gap_rows(
+    bright: np.ndarray,
+    texture: np.ndarray,
+    b_floor: float,
+    b_range: float,
+    tex_lo: float,
+    gap_bright: bool,
+) -> np.ndarray:
+    """Rows that look like unexposed film: texture-free *and* at the
+    brightness end the film base occupies.
+
+    Clear film reads dark on a negative split in density space (and on a
+    positive scan) but bright on a raw negative scan, so the polarity has
+    to be explicit — anchoring to the wrong end drags frame edges into
+    the inter-frame gap (black bands) or into the image itself. The
+    margin is narrow on purpose: only near-base rows qualify, so thin but
+    smooth image content (hazy sky) is not mistaken for unexposed film.
+    """
+    margin = 0.08 * max(b_range, 1e-6)
+    if gap_bright:
+        extreme = bright > b_floor + b_range - margin
+    else:
+        extreme = bright < b_floor + margin
+    return extreme & (texture < max(tex_lo, 1e-6))
+
+
 def _anchor_bounds_to_gaps(
-    frames: list[Frame], bright: np.ndarray, pitch_d: float, frame_d: float, h: int
+    frames: list[Frame],
+    slots: list[float],
+    gap_rows: np.ndarray,
+    pitch_d: float,
+    frame_d: float,
+    h: int,
 ) -> list[Frame]:
     """Place each interior frame edge on the measured inter-frame gap.
 
-    Prior-centred bounds drift by a few percent of the pitch, which on
-    density-space negatives shows up as a black band where the bound
-    reaches into the clear film. The gap centre is the brightness minimum
-    between two frame centres; the edge then sits half a gap away from it.
+    Prior-centred bounds drift by a few percent of the pitch, which shows
+    up as a band of clear film along the frame edge. Adjacent slots sit
+    exactly one pitch apart, so the real gap straddles their midpoint:
+    the longest unexposed-film run within ±0.3 pitch of it is the gap, and
+    the frame edges snap to its two ends. Using slot midpoints (rather
+    than detected frame centres) keeps this working when a frame was cut
+    short or clamped at the strip end.
     """
-    if len(frames) < 2:
+    if len(frames) < 2 or len(slots) != len(frames):
         return frames
-    gap_half = max((pitch_d - frame_d) / 2.0, 0.0)
-    k = max(3, int(pitch_d) // 20)
-    sm = np.convolve(bright.astype(np.float64), np.ones(k) / k, mode="same")
     out = [Frame(f.start, f.end, f.source, f.confidence) for f in frames]
+    min_run = max(int(0.02 * pitch_d), 2)
     for i in range(len(out) - 1):
         a, b = out[i], out[i + 1]
-        ca, cb = (a.start + a.end) / 2.0, (b.start + b.end) / 2.0
-        mid = (ca + cb) / 2.0
-        lo = int(max(mid - 0.3 * pitch_d, ca + 0.5 * frame_d))
-        hi = int(min(mid + 0.3 * pitch_d, cb - 0.5 * frame_d))
-        if hi - lo < 3:
+        mid = (slots[i] + slots[i + 1]) / 2.0
+        lo = int(max(mid - 0.3 * pitch_d, a.start + 0.35 * frame_d, 0))
+        hi = int(min(mid + 0.3 * pitch_d, b.end - 0.35 * frame_d, h))
+        if hi - lo < min_run:
             continue
-        gc = lo + int(np.argmin(sm[lo:hi]))
-        a.end = int(round(gc - gap_half))
-        b.start = int(round(gc + gap_half))
+        runs = [r for r in _runs(gap_rows[lo:hi], hi - lo) if r[1] - r[0] >= min_run]
+        if not runs:
+            continue
+        g0, g1 = min(runs, key=lambda r: abs((lo + (r[0] + r[1]) / 2) - mid))
+        edge_a, edge_b = lo + g0, lo + g1
+        # edges may move in *either* direction: detected runs are often
+        # short (thin/hazy areas score low), and the gap run is the truth
+        if edge_a > a.start + 0.3 * frame_d:
+            a.end = edge_a
+        if edge_b < b.end - 0.3 * frame_d:
+            b.start = edge_b
     for f in out:
         f.start = max(f.start, 0)
         f.end = min(f.end, h)
-        if f.end - f.start < frame_d * 0.5:
-            f.start, f.end = int(f.end - frame_d), f.end  # keep a sane length
-            f.start = max(f.start, 0)
-    return [f for f in out if f.end - f.start >= frame_d * 0.5]
+    return out
 
 
-def _trim_gap_edges(
-    start: int, end: int, bright: np.ndarray, texture: np.ndarray
-) -> tuple[int, int]:
+def _trim_gap_edges(start: int, end: int, gap_rows: np.ndarray) -> tuple[int, int]:
     """Pull frame bounds off unexposed film that crept in at the edges.
 
-    Density-space negatives render clear film as black, so a bound that
-    reaches into the inter-frame gap shows up as a black band. Only rows
-    near the film base *and* texture-free are removed, at most 12% per
-    side, so bright low-contrast content (sky, snow) stays put.
+    Only rows already classified as unexposed film are removed, at most
+    12% per side, so low-contrast image content (hazy sky, snow) stays.
     """
     if end - start < 16:
         return start, end
-    seg_b = bright[start:end]
-    seg_t = texture[start:end]
-    b_hi = float(np.percentile(seg_b, 95))
-    t_hi = float(np.percentile(seg_t, 75))
-    if b_hi <= 0 or t_hi <= 0:
-        return start, end
-    b_bar, t_bar = 0.08 * b_hi, 0.12 * t_hi
     limit = max(int(0.12 * (end - start)), 1)
     lo, hi = start, end
     for _ in range(limit):
-        if lo < hi and seg_b[lo - start] < b_bar and seg_t[lo - start] < t_bar:
+        if lo < hi and gap_rows[lo]:
             lo += 1
         else:
             break
     for _ in range(limit):
-        if hi > lo and seg_b[hi - 1 - start] < b_bar and seg_t[hi - 1 - start] < t_bar:
+        if hi > lo and gap_rows[hi - 1]:
             hi -= 1
         else:
             break
@@ -206,8 +231,16 @@ def strip_column_bounds(small: np.ndarray, frames: list[list[int]]) -> tuple[int
     return c0, c1
 
 
-def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitResult:
-    """Detect frames on a downsampled strip; frame coords are full-res."""
+def split_strip(
+    small: np.ndarray, step: int, fmt: FilmFormat | None, gap_bright: bool = False
+) -> SplitResult:
+    """Detect frames on a downsampled strip; frame coords are full-res.
+
+    ``gap_bright`` says which brightness end unexposed film occupies in
+    the array being passed: False for density space (the CLI converts
+    C-41 scans before splitting, so clear film reads dark) and for
+    positive scans; True only for raw negative scans.
+    """
     res = SplitResult()
     h, w, _ = small.shape
     sprocket = fmt.sprocket if fmt else False
@@ -239,6 +272,7 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
     tex_n = np.clip((texture - t_floor) / t_range, 0, 1)
     score = 0.55 * bright_n + 0.45 * tex_n
     score[fog] = 0.0
+    unexposed = _gap_rows(bright, texture, b_floor, b_range, tex_lo, gap_bright)
 
     px_per_mm = (w * step) / fmt.film_width if fmt else None
     pitch0 = px_per_mm * fmt.pitch if fmt else None
@@ -270,22 +304,33 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
 
     if fmt and pitch0 and len(frames) >= 1:
         pitch_d = pitch0 / step
-        frame_d = px_per_mm * fmt.frame_along / step
-        centers = sorted((r[0] + r[1]) / 2 for r in frames)
 
-        # measured pitch from center pairs that agree with the prior
-        diffs = [b - a for a, b in zip(centers, centers[1:])]
+        # Pitch from the unexposed gaps themselves: gap centres are set by
+        # the film advance, not by how bright or clipped a frame is, so a
+        # dark or trimmed frame cannot distort the estimate the way frame
+        # centres do. Edge gaps (leader/tail) are excluded.
+        min_gap = max(int(0.03 * pitch_d), 2)
+        gap_c = [
+            (r[0] + r[1]) / 2.0
+            for r in _runs(unexposed, h)
+            if r[1] - r[0] >= min_gap and r[0] > 0.02 * h and r[1] < 0.98 * h
+        ]
+        diffs = [b - a for a, b in zip(gap_c, gap_c[1:])]
         near = [d for d in diffs if abs(d / pitch_d - 1) < 0.25]
-        if len(near) >= max(1, len(diffs) // 2) and near:
+        if near:
             pitch_d = float(np.median(near))
             res.px_per_mm = pitch_d * step / fmt.pitch
-            res.notes.append(f"pitch measured {pitch_d * step:.0f}px")
+            res.notes.append(f"pitch measured {pitch_d * step:.0f}px from {len(near)} gap pair(s)")
         else:
             res.px_per_mm = px_per_mm
             res.notes.append(f"pitch from prior {pitch0:.0f}px")
         res.pitch_px = pitch_d * step
+        frame_d = res.px_per_mm * fmt.frame_along / step
+        centers = sorted((r[0] + r[1]) / 2 for r in frames)
 
-        # grid-anchor voting: choose the phase that explains most centers
+        # Slot grid: phase with the most support among detected frame
+        # centres. The pitch itself comes from the gaps above, so a
+        # lopsided frame cannot bend the spacing; only the phase votes.
         best_anchor, best_hits = centers[0], -1
         for anchor in centers:
             hits = sum(
@@ -300,6 +345,7 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
         slots = [best_anchor + k * pitch_d for k in range(k_lo, k_hi + 1)]
 
         final: list[Frame] = []
+        frame_slots: list[float] = []
         for i, slot in enumerate(slots):
             near_c = [c for c in centers if abs(c - slot) < 0.3 * pitch_d]
             if near_c:
@@ -330,12 +376,13 @@ def split_strip(small: np.ndarray, step: int, fmt: FilmFormat | None) -> SplitRe
                 start = final[-1].end + 2
             if end - start >= frame_d * 0.5:
                 final.append(Frame(start, end, src, conf))
+                frame_slots.append(slot)
         if final:
-            final = _anchor_bounds_to_gaps(final, bright, pitch_d, frame_d, h)
+            final = _anchor_bounds_to_gaps(final, frame_slots, unexposed, pitch_d, frame_d, h)
             # trim after anchoring: gap rows re-enter bounds when the real
             # gap is wider than the format prior
             for f in final:
-                f.start, f.end = _trim_gap_edges(f.start, f.end, bright, texture)
+                f.start, f.end = _trim_gap_edges(f.start, f.end, unexposed)
             # A frame cut off by the strip's end cannot be delivered whole
             # (usually the leader's frame-number imprint, or a partial last
             # exposure). Interior short frames are left to the blank check.
